@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KUMARSPHOTO Culling Studio</title>
+<style>
+  /* BRAND COLOURS: placeholder palette. Replace these values with the KUMARSPHOTO colours. */
+  :root {
+    --bg: #0e1116; --panel: #161b22; --panel2: #1c222b; --line: #2a313c;
+    --text: #e6edf3; --muted: #8b96a5; --accent: #3b82f6; --accent2: #60a5fa;
+    --pick: #22c55e; --dup: #f59e0b; --bad: #ef4444; --rej: #6b7280;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    background: var(--bg); color: var(--text); font-size: 14px;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  button, input, select { font: inherit; color: inherit; }
+
+  header {
+    height: 56px; flex: 0 0 56px; display: flex; align-items: center; gap: 14px;
+    padding: 0 18px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: .2px; }
+  .brand svg { width: 26px; height: 26px; }
+  .brand-sub { font-weight: 500; color: var(--accent2); margin-left: 2px; }
+  .brand small { font-weight: 500; color: var(--muted); font-size: 12px; margin-left: 4px; }
+  .spacer { flex: 1; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
+    background: var(--panel2); border: 1px solid var(--line); color: var(--muted); font-size: 12px;
+  }
+  .pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--pick); display: inline-block; }
+
+  .layout { flex: 1; display: flex; min-height: 0; }
+
+  aside {
+    width: 300px; flex: 0 0 300px; background: var(--panel); border-right: 1px solid var(--line);
+    overflow-y: auto; padding: 16px 16px 24px;
+  }
+  .section { margin-bottom: 22px; }
+  .section h3 {
+    margin: 0 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .9px; color: var(--muted); font-weight: 700;
+  }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px; width: 100%;
+    padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2);
+    cursor: pointer; font-weight: 600; font-size: 13px; white-space: nowrap;
+  }
+  .btn:hover:not(:disabled) { border-color: #3b4453; background: #222a35; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent2); border-color: var(--accent2); }
+  .btn.keep.on { background: rgba(34,197,94,.18); border-color: var(--pick); color: var(--pick); }
+  .btn.reject.on { background: rgba(239,68,68,.18); border-color: var(--bad); color: var(--bad); }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn-row { display: flex; gap: 8px; margin-top: 8px; }
+  .btn-row .btn { width: auto; flex: 1; }
+  .chosen { color: var(--muted); font-size: 12.5px; margin: 8px 0 0; }
+
+  .field { margin-bottom: 14px; }
+  .field label { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 6px; }
+  .field label span { color: var(--muted); }
+  .field small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 5px; line-height: 1.4; }
+  input[type=number], select {
+    width: 100%; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; outline: none;
+  }
+  input[type=number]:focus, select:focus { border-color: var(--accent); }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  .check { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer; }
+  .check:hover { background: var(--panel2); }
+  .check input { accent-color: var(--accent); width: 15px; height: 15px; }
+  .check b { font-weight: 600; }
+  .check em { display: block; font-style: normal; color: var(--muted); font-size: 11.5px; }
+
+  main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
+  .dropzone {
+    flex: 1; margin: 28px; border: 2px dashed #2f3845; border-radius: 16px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 40px;
+    background: radial-gradient(ellipse at center, #141a23 0%, var(--bg) 70%);
+  }
+  .dropzone.over { border-color: var(--accent); background: #101a2a; }
+  .dropzone svg { width: 64px; height: 64px; color: var(--accent2); margin-bottom: 14px; }
+  .dropzone h2 { margin: 0 0 8px; font-size: 22px; }
+  .dropzone p { margin: 0 0 20px; color: var(--muted); max-width: 520px; line-height: 1.5; }
+  .dropzone .btn { width: auto; padding: 10px 18px; }
+  .dropzone .btn-row { justify-content: center; }
+  .hint { margin-top: 18px; font-size: 12px; color: var(--muted); }
+
+  .workspace { flex: 1; display: none; flex-direction: column; min-height: 0; }
+  .workspace.show { display: flex; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 18px 22px 0; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .stat .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .6px; }
+  .stat .value { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .stat.pick .value { color: var(--pick); }
+  .stat.dup .value { color: var(--dup); }
+  .stat.bad .value { color: var(--bad); }
+
+  .progress {
+    margin: 14px 22px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px;
+  }
+  .progress .top { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+  .bar { height: 8px; background: #0b0e13; border-radius: 999px; overflow: hidden; border: 1px solid var(--line); }
+  .bar > div { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .2s; }
+  .warn { color: #fbbf24; font-size: 12.5px; margin-top: 8px; min-height: 0; }
+
+  .toolbar { display: flex; align-items: center; gap: 12px; padding: 14px 22px 10px; flex-wrap: wrap; }
+  .tabs { display: flex; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 3px; }
+  .tab {
+    padding: 6px 12px; border-radius: 7px; border: 0; background: transparent; cursor: pointer; color: var(--muted); font-weight: 600; font-size: 13px;
+  }
+  .tab.active { background: var(--panel2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
+  .tab .n { color: var(--muted); font-weight: 500; margin-left: 4px; }
+  .toolbar select { width: auto; padding: 6px 10px; }
+  #summary { color: var(--muted); font-size: 12.5px; }
+  .toolbar .spacer { flex: 1; }
+  .toolbar .btn { width: auto; padding: 7px 12px; }
+  .keys { color: var(--muted); font-size: 12px; }
+  kbd { background: var(--panel2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; font-size: 11px; font-family: inherit; }
+
+  .grid-wrap { flex: 1; overflow-y: auto; padding: 4px 22px 22px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+  .card {
+    position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+    cursor: pointer; text-align: left; padding: 0; transition: transform .12s, border-color .12s, opacity .12s;
+  }
+  .card:hover { transform: translateY(-2px); border-color: #3b4453; }
+  .card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(59,130,246,.35); }
+  .card.is-rej { opacity: .5; }
+  .card .thumb { aspect-ratio: 4 / 3; background: #0b0e13; overflow: hidden; }
+  .card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .card .body { padding: 10px 11px 11px; }
+  .card .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .card .fname { font-weight: 600; font-size: 12.5px; margin-top: 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .why { color: var(--muted); font-size: 11.5px; margin-top: 4px; line-height: 1.35; min-height: 30px; }
+  .card .rank { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .card .acts { display: flex; gap: 6px; margin-top: 8px; }
+  .card .acts button {
+    flex: 1; padding: 5px 0; border-radius: 6px; border: 1px solid var(--line); background: var(--panel2); cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted);
+  }
+  .card .acts button.keep.on { background: rgba(34,197,94,.18); border-color: var(--pick); color: var(--pick); }
+  .card .acts button.reject.on { background: rgba(239,68,68,.18); border-color: var(--bad); color: var(--bad); }
+  .badge { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; padding: 3px 7px; border-radius: 6px; }
+  .badge.b0 { background: rgba(34,197,94,.15); color: var(--pick); }
+  .badge.b1 { background: rgba(245,158,11,.15); color: var(--dup); }
+  .badge.b2 { background: rgba(239,68,68,.15); color: var(--bad); }
+  .badge.bo { background: rgba(107,114,128,.25); color: #d1d5db; }
+  .card.t0 { box-shadow: inset 0 3px 0 var(--pick); }
+  .card.t1 { box-shadow: inset 0 3px 0 var(--dup); }
+  .card.t2 { box-shadow: inset 0 3px 0 var(--bad); }
+  .empty { color: var(--muted); padding: 40px; text-align: center; grid-column: 1 / -1; }
+
+  .modal { position: fixed; inset: 0; background: rgba(4, 6, 10, .78); display: none; align-items: center; justify-content: center; padding: 24px; z-index: 10; }
+  .modal.show { display: flex; }
+  .modal .sheet {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px; max-width: 1100px; width: 100%; max-height: 92vh;
+    display: grid; grid-template-columns: 1fr 300px; overflow: hidden;
+  }
+  .modal img { width: 100%; height: 100%; max-height: 92vh; object-fit: contain; background: #000; }
+  .modal .info { padding: 18px; overflow-y: auto; display: flex; flex-direction: column; }
+  .modal h3 { margin: 0 0 12px; font-size: 16px; word-break: break-all; }
+  .modal dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0 0 14px; font-size: 13px; }
+  .modal dt { color: var(--muted); }
+  .modal dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .modal ul { padding-left: 18px; margin: 0 0 14px; line-height: 1.5; }
+  .modal .decide { display: flex; gap: 8px; margin-bottom: 8px; }
+  .modal .decide .btn { width: auto; flex: 1; }
+  .modal .nav { display: flex; gap: 8px; margin-bottom: 14px; }
+  .modal .nav .btn { width: auto; flex: 1; }
+  .modal .close { margin-top: auto; }
+  .modal .keyhelp { color: var(--muted); font-size: 11.5px; margin: 0 0 12px; line-height: 1.6; }
+
+  @media (max-width: 900px) {
+    aside { width: 240px; flex-basis: 240px; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .modal .sheet { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="12" cy="12" r="10" stroke="#60a5fa" stroke-width="2"/>
+      <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1" stroke="#3b82f6" stroke-width="1.2" opacity=".6"/>
+      <circle cx="12" cy="12" r="3" fill="#60a5fa"/>
+    </svg>
+    KUMARSPHOTO <span class="brand-sub">Culling Studio</span> <small>photo culling in your browser</small>
+  </div>
+  <div class="spacer"></div>
+  <div class="pill"><i></i> Local processing · photos stay on this computer</div>
+</header>
+
+<div class="layout">
+  <aside>
+    <div class="section">
+      <h3>Photos</h3>
+      <button class="btn primary" id="pickFiles">Add photos</button>
+      <div class="btn-row"><button class="btn" id="pickFolder">Choose folder</button></div>
+      <input id="files" type="file" accept=".jpg,.jpeg,image/jpeg" multiple hidden>
+      <input id="folder" type="file" webkitdirectory hidden>
+      <p class="chosen" id="picked">No photos yet.</p>
+    </div>
+
+    <div class="section">
+      <h3>Selection</h3>
+      <div class="field">
+        <label for="target">Picks to mark <span>top N</span></label>
+        <input id="target" type="number" min="1" value="200">
+        <small>The best photos start in the shortlist. You can keep or reject any photo afterwards.</small>
+      </div>
+      <div class="field">
+        <label for="dup">Duplicate grouping</label>
+        <select id="dup">
+          <option value="6">Strict: only near-identical frames</option>
+          <option value="8" selected>Balanced</option>
+          <option value="12">Loose: similar poses and scenes</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="eye">Closed-eye sensitivity <span id="eyeVal">0.18</span></label>
+        <input id="eye" type="range" min="0.10" max="0.30" step="0.01" value="0.18">
+        <small>Higher values flag more photos for closed eyes.</small>
+      </div>
+    </div>
+
+    <div class="section">
+      <h3>Checks</h3>
+      <label class="check"><input type="checkbox" id="ckSharp" checked><span><b>Focus and sharpness</b><em>Flags blurry frames</em></span></label>
+      <label class="check"><input type="checkbox" id="ckExpo" checked><span><b>Exposure</b><em>Flags blown or crushed areas</em></span></label>
+      <label class="check"><input type="checkbox" id="ckEyes" checked><span><b>Eyes open</b><em>Flags frames with closed eyes</em></span></label>
+      <label class="check"><input type="checkbox" id="ckDups" checked><span><b>Duplicates</b><em>Groups similar frames</em></span></label>
+    </div>
+
+    <div class="section">
+      <button class="btn primary" id="start" disabled>Start culling</button>
+    </div>
+  </aside>
+
+  <main>
+    <section class="dropzone" id="dropzone">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+        <path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/><path d="M12 4v12M7 9l5-5 5 5"/>
+      </svg>
+      <h2>Drop your JPEG photos here</h2>
+      <p>KUMARSPHOTO Culling Studio ranks a whole shoot: the best frames go to the shortlist, duplicates are grouped, and weak frames are flagged. You make the final call on every photo. Nothing is uploaded.</p>
+      <div class="btn-row">
+        <button class="btn primary" id="dropPick">Choose photos</button>
+        <button class="btn" id="dropFolder">Choose folder</button>
+      </div>
+      <div class="hint">JPEG (.jpg, .jpeg) only · Chrome, Edge or Safari · Mac or Windows</div>
+    </section>
+
+    <section class="workspace" id="workspace">
+      <div class="stats">
+        <div class="stat"><div class="label">Photos</div><div class="value" id="statTotal">0</div></div>
+        <div class="stat pick"><div class="label">Shortlisted</div><div class="value" id="statPicks">0</div></div>
+        <div class="stat dup"><div class="label">Duplicates</div><div class="value" id="statDup">0</div></div>
+        <div class="stat bad"><div class="label">Flagged</div><div class="value" id="statBad">0</div></div>
+      </div>
+
+      <div class="progress">
+        <div class="top"><span id="status">Ready.</span><span id="pct">0%</span></div>
+        <div class="bar"><div id="bar"></div></div>
+        <div class="warn" id="warn"></div>
+      </div>
+
+      <div class="toolbar">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-filter="all">All <span class="n" id="nAll">0</span></button>
+          <button class="tab" data-filter="short">Shortlist <span class="n" id="nShort">0</span></button>
+          <button class="tab" data-filter="dup">Duplicates <span class="n" id="nDup">0</span></button>
+          <button class="tab" data-filter="bad">Flagged <span class="n" id="nBad">0</span></button>
+          <button class="tab" data-filter="rej">Rejected <span class="n" id="nRej">0</span></button>
+        </div>
+        <select id="sortSel" aria-label="Sort">
+          <option value="rank">Sort: best first</option>
+          <option value="name">Sort: file name</option>
+        </select>
+        <span id="summary"></span>
+        <span class="keys"><kbd>K</kbd> keep · <kbd>X</kbd> reject · <kbd>←</kbd><kbd>→</kbd> move</span>
+        <div class="spacer"></div>
+        <button class="btn primary" id="saveFolder" disabled>Save shortlist to folder</button>
+        <button class="btn" id="dlPicks" disabled>Export shortlist (ZIP)</button>
+        <button class="btn" id="dlCsv" disabled>Export report (CSV)</button>
+      </div>
+
+      <div class="grid-wrap"><div class="grid" id="results"></div></div>
+    </section>
+  </main>
+</div>
+
+<div class="modal" id="modal" role="dialog" aria-modal="true">
+  <div class="sheet">
+    <img id="modalImg" alt="">
+    <div class="info">
+      <h3 id="modalName"></h3>
+      <dl id="modalMeta"></dl>
+      <h4 style="margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted)">Why</h4>
+      <ul id="modalWhy"></ul>
+      <div class="decide">
+        <button class="btn keep" id="modalKeep">Keep <kbd>K</kbd></button>
+        <button class="btn reject" id="modalReject">Reject <kbd>X</kbd></button>
+      </div>
+      <div class="nav">
+        <button class="btn" id="modalPrev">← Previous</button>
+        <button class="btn" id="modalNext">Next →</button>
+      </div>
+      <p class="keyhelp">Keep or reject toggles back to automatic if you press the same key again. Esc closes this view.</p>
+      <button class="btn close" id="modalClose">Close</button>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
