@@ -22,7 +22,7 @@ const els = {
   statTotal: $("statTotal"), statPicks: $("statPicks"), statDup: $("statDup"), statBad: $("statBad"),
   nAll: $("nAll"), nShort: $("nShort"), nDup: $("nDup"), nBad: $("nBad"), nRej: $("nRej"),
   bar: $("bar"), pct: $("pct"), status: $("status"), warn: $("warn"),
-  summary: $("summary"), results: $("results"),
+  progress: $("progress"), summary: $("summary"), results: $("results"),
   modal: $("modal"), modalImg: $("modalImg"), modalName: $("modalName"),
   modalMeta: $("modalMeta"), modalWhy: $("modalWhy"), modalClose: $("modalClose"),
   modalKeep: $("modalKeep"), modalReject: $("modalReject"),
@@ -155,7 +155,15 @@ function setChosen(list) {
     ? `${count} photo${count === 1 ? "" : "s"} ready` +
       (rawCount ? ` (${rawCount} RAW: slower; JPEG is faster)` : "")
     : "No JPEG or RAW photos in that selection.";
-  els.start.disabled = chosen.length === 0;
+  els.start.disabled = count === 0;
+  const skipped = list.length - count;
+  els.warn.textContent = skipped ? `${skipped} file(s) skipped: not JPEG or RAW.` : "";
+  els.warn.classList.toggle("err", skipped > 0);
+  if (count === 0) {
+    setProgress(0, 1, "No JPEG or RAW photos in that selection. Choose again.", true);
+  } else {
+    setProgress(0, count, `${count} photo(s) selected. Nothing is uploaded: they are read on this computer. Press Start culling.`);
+  }
 }
 
 function showWorkspace(show) {
@@ -416,20 +424,25 @@ function rankItems(items, opts) {
 }
 
 // ---------- Analysis ----------
-function setProgress(done, total, text) {
+function setProgress(done, total, text, isError = false) {
+  els.progress.hidden = false;
   const frac = total ? done / total : 0;
   els.bar.style.width = (frac * 100).toFixed(1) + "%";
   els.pct.textContent = Math.round(frac * 100) + "%";
   els.status.textContent = text;
+  els.status.classList.toggle("err", isError);
 }
 
 async function analyze(files, opts) {
+  if (opts.checks.eyes && !landmarker) {
+    setProgress(0, files.length, "Loading the face-detection model (first run only; needs internet)...");
+  }
   const lm = opts.checks.eyes ? await getLandmarker() : null;
   const items = [];
   skippedNames = [];
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
-    setProgress(i, files.length, `Analyzing ${i + 1} of ${files.length}: ${f.name}`);
+    setProgress(i, files.length, `${isRaw(f) ? "Reading RAW preview" : "Analyzing"} ${i + 1} of ${files.length}: ${f.name}`);
     try {
       const { canvas, ctx, w, h } = await decodeScaled(f);
       const { sharpness, clipped } = grayAndStats(ctx, w, h);
@@ -728,7 +741,7 @@ els.saveFolder.addEventListener("click", async () => {
     }
     setProgress(list.length, list.length, `Saved ${list.length} shortlisted photo(s) to the folder you chose.`);
   } catch (err) {
-    setProgress(0, 1, "Saving stopped: " + err.message);
+    setProgress(0, 1, "Saving stopped: " + err.message, true);
     console.error(err);
   }
 });
@@ -736,9 +749,18 @@ els.saveFolder.addEventListener("click", async () => {
 els.dlPicks.addEventListener("click", async () => {
   const list = shortlistRows();
   if (!list.length) return;
-  const zip = new JSZip();
-  list.forEach((r, i) => zip.file(shortlistName(i, r.file), r.fileObj));
-  saveBlob(await zip.generateAsync({ type: "blob" }), "SHORTLISTED.zip");
+  setProgress(0, 100, `Building a ZIP of ${list.length} shortlisted photo(s)...`);
+  try {
+    const zip = new JSZip();
+    list.forEach((r, i) => zip.file(shortlistName(i, r.file), r.fileObj));
+    const blob = await zip.generateAsync({ type: "blob" }, (m) =>
+      setProgress(Math.round(m.percent), 100, `Building a ZIP of ${list.length} shortlisted photo(s)...`));
+    saveBlob(blob, "SHORTLISTED.zip");
+    setProgress(1, 1, `ZIP ready: ${list.length} shortlisted photo(s) downloaded as SHORTLISTED.zip.`);
+  } catch (err) {
+    setProgress(0, 1, "ZIP failed: " + err.message, true);
+    console.error(err);
+  }
 });
 
 els.dlCsv.addEventListener("click", () => {
@@ -782,18 +804,21 @@ els.start.addEventListener("click", async () => {
   updateStats([]);
   els.results.replaceChildren();
   els.warn.textContent = "";
+  els.warn.classList.remove("err");
   els.start.disabled = true;
   showWorkspace(true);
+  setProgress(0, files.length, `Starting with ${files.length} photo(s)...`);
 
   try {
     const items = await analyze(files, opts);
     if (skippedNames.length) {
+      els.warn.classList.add("err");
       const shown = skippedNames.slice(0, 5).join(", ") + (skippedNames.length > 5 ? " and more" : "");
       els.warn.textContent = [els.warn.textContent, `Skipped ${skippedNames.length} file(s) that could not be read: ${shown}.`]
         .filter(Boolean).join(" ");
     }
     if (!items.length) {
-      setProgress(0, 1, "No readable photos.");
+      setProgress(0, 1, "No readable photos. Check the file types, then try again.", true);
       return;
     }
     setProgress(items.length, items.length, "Ranking photos...");
@@ -811,7 +836,7 @@ els.start.addEventListener("click", async () => {
     refresh();
     setProgress(items.length, items.length, `Done. ${lastRows.length} photos ranked, ${shortlistRows().length} shortlisted.`);
   } catch (err) {
-    setProgress(0, 1, "Something went wrong: " + err.message);
+    setProgress(0, 1, "Something went wrong: " + err.message, true);
     console.error(err);
   } finally {
     els.start.disabled = chosen.length === 0;

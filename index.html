@@ -107,6 +107,7 @@
   .bar { height: 8px; background: #0b0e13; border-radius: 999px; overflow: hidden; border: 1px solid var(--line); }
   .bar > div { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .2s; }
   .warn { color: #fbbf24; font-size: 12.5px; margin-top: 8px; min-height: 0; }
+  .warn.err, .progress .top .err { color: #f87171; }
 
   .toolbar { display: flex; align-items: center; gap: 12px; padding: 14px 22px 10px; flex-wrap: wrap; }
   .tabs { display: flex; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 3px; }
@@ -242,6 +243,12 @@
   </aside>
 
   <main>
+    <div class="progress" id="progress" aria-live="polite" hidden>
+      <div class="top"><span id="status">Ready.</span><span id="pct">0%</span></div>
+      <div class="bar"><div id="bar"></div></div>
+      <div class="warn" id="warn"></div>
+    </div>
+
     <section class="dropzone" id="dropzone">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
         <path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/><path d="M12 4v12M7 9l5-5 5 5"/>
@@ -261,12 +268,6 @@
         <div class="stat pick"><div class="label">Shortlisted</div><div class="value" id="statPicks">0</div></div>
         <div class="stat dup"><div class="label">Duplicates</div><div class="value" id="statDup">0</div></div>
         <div class="stat bad"><div class="label">Flagged</div><div class="value" id="statBad">0</div></div>
-      </div>
-
-      <div class="progress">
-        <div class="top"><span id="status">Ready.</span><span id="pct">0%</span></div>
-        <div class="bar"><div id="bar"></div></div>
-        <div class="warn" id="warn"></div>
       </div>
 
       <div class="toolbar">
