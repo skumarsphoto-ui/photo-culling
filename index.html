@@ -201,7 +201,7 @@
       <h3>Photos</h3>
       <button class="btn primary" id="pickFiles">Add photos</button>
       <div class="btn-row"><button class="btn" id="pickFolder">Choose folder</button></div>
-      <input id="files" type="file" accept=".jpg,.jpeg,image/jpeg" multiple hidden>
+      <input id="files" type="file" accept=".jpg,.jpeg,image/jpeg,.dng,.cr2,.nef,.nrw,.arw,.srf,.sr2,.pef,.srw,.erf,.3fr,.iiq" multiple hidden>
       <input id="folder" type="file" webkitdirectory hidden>
       <p class="chosen" id="picked">No photos yet.</p>
     </div>
@@ -246,13 +246,13 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
         <path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/><path d="M12 4v12M7 9l5-5 5 5"/>
       </svg>
-      <h2>Drop your JPEG photos here</h2>
+      <h2>Drop your photos here</h2>
       <p>KUMARSPHOTO Culling Studio ranks a whole shoot: the best frames go to the shortlist, duplicates are grouped, and weak frames are flagged. You make the final call on every photo. Nothing is uploaded.</p>
       <div class="btn-row">
         <button class="btn primary" id="dropPick">Choose photos</button>
         <button class="btn" id="dropFolder">Choose folder</button>
       </div>
-      <div class="hint">JPEG (.jpg, .jpeg) only · Chrome, Edge or Safari · Mac or Windows</div>
+      <div class="hint">JPEG (.jpg, .jpeg) recommended, fastest · RAW (.dng, .cr2, .nef, .arw and similar) works but takes longer · Chrome, Edge or Safari · Mac or Windows</div>
     </section>
 
     <section class="workspace" id="workspace">

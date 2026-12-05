@@ -38,6 +38,7 @@ let previewRow = null;    // photo open in the preview, or null
 let chosen = [];
 let currentFilter = "all";
 let objectUrls = [];
+let skippedNames = [];    // files the last analysis could not read
 
 // ---------- Decisions and shortlist ----------
 // A photo is shortlisted if the photographer kept it, or if it is an automatic pick and not rejected.
@@ -60,14 +61,100 @@ function setDecision(r, value) {
   if (previewRow === r) renderPreview();
 }
 
+// ---------- RAW files ----------
+// RAW files are analysed through the JPEG preview each one contains, the same method as rank.py.
+// The original RAW file is what gets saved or exported. RAW is slower than JPEG: the whole file is read first.
+const RAW_EXT = /\.(dng|cr2|nef|nrw|arw|srf|sr2|pef|srw|erf|3fr|iiq)$/i;
+const isRaw = (file) => RAW_EXT.test(file.name);
+
+// Find the JPEG previews in a TIFF-based RAW file by reading its image directories.
+// Returns Blobs, widest preview first.
+function rawPreviews(buffer) {
+  const len = buffer.byteLength;
+  if (len < 8) return [];
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  let le;
+  if (bytes[0] === 0x49 && bytes[1] === 0x49) le = true;        // "II": little-endian
+  else if (bytes[0] === 0x4d && bytes[1] === 0x4d) le = false;  // "MM": big-endian
+  else return [];
+  if (view.getUint16(2, le) !== 42) return [];
+
+  // Values of a SHORT or LONG entry, or null for other types or a corrupt entry.
+  const readValues = (p, type, count) => {
+    const unit = type === 3 ? 2 : type === 4 ? 4 : 0;
+    if (!unit || count < 1 || unit * count > len) return null;
+    const start = unit * count <= 4 ? p + 8 : view.getUint32(p + 8, le);
+    if (start + unit * count > len) return null;
+    const out = [];
+    for (let k = 0; k < count; k++) {
+      out.push(unit === 2 ? view.getUint16(start + 2 * k, le) : view.getUint32(start + 4 * k, le));
+    }
+    return out;
+  };
+
+  const found = [];
+  const seen = new Set();
+  const queue = [view.getUint32(4, le)];
+  while (queue.length) {
+    const off = queue.shift();
+    if (seen.has(off) || off + 2 > len) continue;
+    seen.add(off);
+    const n = view.getUint16(off, le);
+    const tags = new Map();
+    for (let k = 0; k < n; k++) {
+      const p = off + 2 + k * 12;
+      if (p + 12 > len) break;
+      const values = readValues(p, view.getUint16(p + 2, le), view.getUint32(p + 4, le));
+      if (values) tags.set(view.getUint16(p, le), values);
+    }
+    const first = (tag) => (tags.has(tag) ? tags.get(tag)[0] : undefined);
+    const width = first(256) || 0; // ImageWidth
+    const addJpeg = (start, length) => {
+      if (start === undefined || length === undefined || start + length > len) return;
+      if (bytes[start] === 0xff && bytes[start + 1] === 0xd8) {
+        found.push({ width, blob: new Blob([bytes.subarray(start, start + length)], { type: "image/jpeg" }) });
+      }
+    };
+    if (first(513) !== undefined && first(514) !== undefined) addJpeg(first(513), first(514));
+    const compression = first(259);
+    if ((compression === 6 || compression === 7) && tags.has(273) && tags.has(279) && tags.get(273).length === 1) {
+      addJpeg(first(273), first(279)); // JPEG in a single strip
+    }
+    if (tags.has(330)) queue.push(...tags.get(330)); // SubIFDs can hold the larger previews
+    const nextPos = off + 2 + n * 12;
+    if (nextPos + 4 <= len) queue.push(view.getUint32(nextPos, le));
+  }
+  found.sort((a, b) => b.width - a.width);
+  return found.map((f) => f.blob);
+}
+
+// Open a photo for analysis. A RAW file opens through its first preview that decodes.
+async function openImage(file) {
+  if (!isRaw(file)) return createImageBitmap(file);
+  const previews = rawPreviews(await file.arrayBuffer());
+  for (const blob of previews) {
+    try {
+      return await createImageBitmap(blob);
+    } catch (err) {
+      // not a usable preview; try the next one
+    }
+  }
+  throw new Error("no embedded JPEG preview in this RAW file");
+}
+
 // ---------- File selection ----------
 const isJpeg = (file) => /\.(jpe?g)$/i.test(file.name);
+const isSupported = (file) => isJpeg(file) || isRaw(file);
 
 function setChosen(list) {
-  chosen = [...list].filter(isJpeg).sort((a, b) => a.name.localeCompare(b.name));
-  els.picked.textContent = chosen.length
-    ? `${chosen.length} JPEG photo${chosen.length === 1 ? "" : "s"} ready`
-    : "No JPEG photos in that selection.";
+  chosen = [...list].filter(isSupported).sort((a, b) => a.name.localeCompare(b.name));
+  const count = chosen.length;
+  const rawCount = chosen.filter(isRaw).length;
+  els.picked.textContent = count
+    ? `${count} photo${count === 1 ? "" : "s"} ready` +
+      (rawCount ? ` (${rawCount} RAW: slower; JPEG is faster)` : "")
+    : "No JPEG or RAW photos in that selection.";
   els.start.disabled = chosen.length === 0;
 }
 
@@ -115,7 +202,7 @@ async function getLandmarker() {
 
 // ---------- Image decoding and measurements ----------
 async function decodeScaled(file) {
-  const bmp = await createImageBitmap(file);
+  const bmp = await openImage(file);
   const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
   const w = Math.max(1, Math.round(bmp.width * scale));
   const h = Math.max(1, Math.round(bmp.height * scale));
@@ -339,6 +426,7 @@ function setProgress(done, total, text) {
 async function analyze(files, opts) {
   const lm = opts.checks.eyes ? await getLandmarker() : null;
   const items = [];
+  skippedNames = [];
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     setProgress(i, files.length, `Analyzing ${i + 1} of ${files.length}: ${f.name}`);
@@ -360,6 +448,7 @@ async function analyze(files, opts) {
       }
       items.push({ file: f, sharpness, clipped, bits, faces, closed });
     } catch (err) {
+      skippedNames.push(f.name);
       console.warn("Skipping unreadable file:", f.name, err);
     }
     if (i % 5 === 4) await new Promise((r) => setTimeout(r, 0)); // keep the page responsive
@@ -698,8 +787,13 @@ els.start.addEventListener("click", async () => {
 
   try {
     const items = await analyze(files, opts);
+    if (skippedNames.length) {
+      const shown = skippedNames.slice(0, 5).join(", ") + (skippedNames.length > 5 ? " and more" : "");
+      els.warn.textContent = [els.warn.textContent, `Skipped ${skippedNames.length} file(s) that could not be read: ${shown}.`]
+        .filter(Boolean).join(" ");
+    }
     if (!items.length) {
-      setProgress(0, 1, "No readable JPEG photos.");
+      setProgress(0, 1, "No readable photos.");
       return;
     }
     setProgress(items.length, items.length, "Ranking photos...");
