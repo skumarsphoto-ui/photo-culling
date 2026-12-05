@@ -661,6 +661,21 @@ function stepPreview(delta) {
   selectRow(idx);
 }
 
+// ---------- Guide ----------
+// The guide opens on a first visit and from the "How to use" button. Closing it on a first visit remembers that.
+const helpEl = $("help");
+const GUIDE_KEY = "kumars-culling-guide-seen-v1";
+function openHelp() { helpEl.classList.add("show"); }
+function closeHelp() {
+  if (!helpEl.classList.contains("show")) return;
+  helpEl.classList.remove("show");
+  try { localStorage.setItem(GUIDE_KEY, "1"); } catch (e) { /* storage blocked */ }
+}
+$("helpOpen").addEventListener("click", openHelp);
+$("helpClose").addEventListener("click", closeHelp);
+helpEl.addEventListener("click", (e) => { if (e.target === helpEl) closeHelp(); });
+try { if (!localStorage.getItem(GUIDE_KEY)) openHelp(); } catch (e) { openHelp(); }
+
 els.modalClose.addEventListener("click", closePreview);
 els.modal.addEventListener("click", (e) => { if (e.target === els.modal) closePreview(); });
 els.modalKeep.addEventListener("click", () => previewRow && setDecision(previewRow, "keep"));
@@ -671,7 +686,8 @@ els.modalNext.addEventListener("click", () => stepPreview(1));
 // Keyboard: K keep, X reject, arrows move, Enter opens, Esc closes.
 document.addEventListener("keydown", (e) => {
   if (e.target.matches && e.target.matches("input, select, textarea")) return;
-  if (e.key === "Escape") { closePreview(); return; }
+  if (e.key === "Escape") { closeHelp(); closePreview(); return; }
+  if (helpEl.classList.contains("show")) return; // no culling keys while the guide is open
   if (!visible.length || !els.workspace.classList.contains("show")) return;
   const current = previewRow || visible[selectedIdx] || visible[0];
   const key = e.key.toLowerCase();
