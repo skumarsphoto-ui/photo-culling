@@ -125,6 +125,15 @@
 
   .grid-wrap { flex: 1; overflow-y: auto; padding: 4px 22px 22px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+  .selbar { display: flex; align-items: center; gap: 8px; padding: 0 22px 10px; flex-wrap: wrap; font-size: 13px; }
+  .selbar #selCount { color: var(--text); font-weight: 600; min-width: 100px; }
+  .selbar .btn { width: auto; padding: 6px 11px; font-size: 12.5px; }
+  .card { content-visibility: auto; contain-intrinsic-size: auto 300px; }
+  .card .thumb { position: relative; }
+  .card .tick { position: absolute; top: 8px; left: 8px; width: 20px; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .grid .card.ticked { border-color: var(--accent2); box-shadow: 0 0 0 2px rgba(96,165,250,.5); }
+  .side-note { display: block; color: var(--muted); font-size: 11.5px; margin-top: 8px; line-height: 1.4; }
+  .btn.link { background: none; border: none; color: var(--muted); font-size: 12px; padding: 6px 0; text-align: left; text-decoration: underline; }
   .card {
     position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
     cursor: pointer; text-align: left; padding: 0; transition: transform .12s, border-color .12s, opacity .12s;
@@ -250,6 +259,8 @@
 
     <div class="section">
       <button class="btn primary" id="start" disabled>Start culling</button>
+      <small class="side-note">Each photo is read once. After that, changing a setting re-ranks instantly, and adding the same photos again is instant.</small>
+      <button class="btn link" id="clearCache" type="button">Forget saved previews</button>
     </div>
   </aside>
 
@@ -294,11 +305,23 @@
           <option value="name">Sort: file name</option>
         </select>
         <span id="summary"></span>
-        <span class="keys"><kbd>K</kbd> keep · <kbd>X</kbd> reject · <kbd>←</kbd><kbd>→</kbd> move</span>
+        <span class="keys"><kbd>K</kbd> keep · <kbd>X</kbd> reject · <kbd>Space</kbd> select · <kbd>←</kbd><kbd>→</kbd> move</span>
         <div class="spacer"></div>
         <button class="btn primary" id="saveFolder" disabled>Save shortlist to folder</button>
+        <button class="btn primary" id="copyRaw" disabled>Copy matching RAW files</button>
         <button class="btn" id="dlPicks" disabled>Export shortlist (ZIP)</button>
+        <button class="btn" id="dlNames" disabled>Export names list</button>
         <button class="btn" id="dlCsv" disabled>Export report (CSV)</button>
+      </div>
+
+      <div class="selbar">
+        <span id="selCount">None selected</span>
+        <button class="btn" id="selAll" disabled>Select all in view</button>
+        <button class="btn keep" id="selKeep" disabled>Keep selected</button>
+        <button class="btn reject" id="selReject" disabled>Reject selected</button>
+        <button class="btn" id="selAuto" disabled>Set selected to automatic</button>
+        <button class="btn" id="selClear" disabled>Clear selection</button>
+        <span class="keys">Tick the box on a photo, or press <kbd>Space</kbd>. Shift-click ticks a range.</span>
       </div>
 
       <div class="grid-wrap"><div class="grid" id="results"></div></div>
@@ -338,6 +361,7 @@
       <li>Click <b>Choose photos</b> to select files, or <b>Choose folder</b> to select a whole folder. You can also drag files onto the page.</li>
       <li>JPEG (.jpg, .jpeg) is the fastest. RAW files (.dng, .cr2, .nef, .arw and similar) also work, but take longer.</li>
       <li>The panel at the top shows how many photos were selected. Files that are not photos are listed in red as skipped.</li>
+      <li><b>Nothing is uploaded.</b> Each photo is read once on this computer, several at a time. A small preview and the measurements are saved in this browser, so adding the same photos again later is instant.</li>
     </ol>
 
     <h3>2. Set the selection</h3>
@@ -351,7 +375,8 @@
     <h3>3. Start culling</h3>
     <ol>
       <li>Click <b>Start culling</b>. The first run downloads the eye-detection model, so it needs an internet connection.</li>
-      <li>Wait for the progress bar to finish. Large shoots and RAW files take longer.</li>
+      <li>Wait for the progress bar to finish. It shows how many photos are done and about how long is left. Large shoots and RAW files take longer.</li>
+      <li>After that, change any setting (picks, duplicates, eye sensitivity, checks) and the results re-rank instantly. The photos are not read again.</li>
     </ol>
 
     <h3>4. Review the results</h3>
@@ -364,11 +389,13 @@
     <h3>5. Make your decisions</h3>
     <ul>
       <li><b>Keep</b> a photo that was not shortlisted, or <b>Reject</b> one that was. Press the same button again to go back to automatic.</li>
+      <li><b>Many photos at once:</b> tick the box on each photo (or press <kbd>Space</kbd>; Shift-click ticks a range), then use <b>Keep selected</b>, <b>Reject selected</b> or <b>Set selected to automatic</b>. <b>Select all in view</b> ticks every photo in the current tab.</li>
       <li>Your decisions are remembered in this browser for the same files. They are lost if a file's name, size or date changes.</li>
     </ul>
     <table>
       <tr><td><kbd>K</kbd></td><td>Keep the selected photo</td></tr>
       <tr><td><kbd>X</kbd></td><td>Reject the selected photo</td></tr>
+      <tr><td><kbd>Space</kbd></td><td>Tick or untick the selected photo for a bulk action</td></tr>
       <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Move between photos</td></tr>
       <tr><td><kbd>Enter</kbd></td><td>Open the selected photo</td></tr>
       <tr><td><kbd>Esc</kbd></td><td>Close the photo preview or this guide</td></tr>
@@ -378,6 +405,8 @@
     <ul>
       <li><b>Save shortlist to folder</b> (Chrome or Edge only): choose a folder, and the shortlisted photos are copied in as <code>SHORTLISTED_001_name.jpg</code>, <code>SHORTLISTED_002_name.jpg</code> and so on, best first.</li>
       <li><b>Export shortlist (ZIP)</b>: the same files in one ZIP download. Use this in Safari or Firefox.</li>
+      <li><b>Copy matching RAW files</b> (Chrome or Edge only): cull the JPEGs, then click this and choose the folder that holds the RAW files of the same shoot. The RAW files with the same names as the shortlist (for example <code>DSC01234.jpg</code> and <code>DSC01234.ARW</code>) are copied into a new <code>SHORTLISTED_RAW</code> folder inside it, numbered in shortlist order. The RAW files are copied, never moved.</li>
+      <li><b>Export names list</b>: a text file with the shortlisted file names, one per line, to find the same photos in Lightroom or Finder.</li>
       <li><b>Export report (CSV)</b>: a spreadsheet of every photo with its result, decision and reasons.</li>
     </ul>
     <p class="note">Your original files are never changed, moved or deleted. Saved files are copies.</p>
@@ -391,6 +420,8 @@
       <tr><td>Closed-eye warning</td><td>The face-detection library did not load. Refresh the page. The other checks still run.</td></tr>
       <tr><td>A file is skipped</td><td>It is not a JPEG or a supported RAW format, or a RAW file has no readable preview. Export it as JPEG and add it again.</td></tr>
       <tr><td>Save to folder is greyed out</td><td>Folder saving works in Chrome and Edge only. Use Export shortlist (ZIP) instead.</td></tr>
+      <tr><td>Some RAW files are not found</td><td>The RAW file must have the same name as the JPEG, apart from the extension. Renamed or edited exports (for example <code>DSC01234-Edit.jpg</code>) do not match.</td></tr>
+      <tr><td>Saved previews</td><td>Small previews are kept in this browser only. Use <b>Forget saved previews</b> in the left panel to remove them.</td></tr>
     </table>
 
     <button class="btn primary close" id="helpClose" type="button">Got it</button>
@@ -398,6 +429,7 @@
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="raw.js"></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>

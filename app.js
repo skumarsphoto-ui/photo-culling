@@ -1,23 +1,36 @@
 // KUMARSPHOTO Culling Studio: photo culling in the browser. Mirrors rank.py: sharpness, exposure,
 // closed eyes, duplicate grouping (DCT perceptual hash), then tiers: picks, duplicates, flagged.
-// The photographer can keep or reject any photo. Photos are read on this computer and never uploaded.
+//
+// Speed: each photo is read once, by several background workers at the same time (worker.js). The
+// measurements and a small thumbnail are saved in this browser (IndexedDB), so adding the same photos
+// again is instant, and changing a setting re-ranks from the saved measurements without reading again.
+// Photos are read on this computer and never uploaded.
 import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const { RAW_EXT, ANY_RAW_EXT, rawPreviews, stemOf, matchRaw } = self.KumarsRaw; // from raw.js
 
 const LEFT_EYE = [159, 145, 33, 133];   // upper lid, lower lid, outer corner, inner corner
 const RIGHT_EYE = [386, 374, 263, 362];
-const MAX_SIDE = 1200;                  // same working size as rank.py
 const TIER_NAMES = ["Pick", "Duplicate", "Flagged"];
 const DECISION_KEY = "kumars-culling-decisions-v1";
+const GUIDE_KEY = "kumars-culling-guide-seen-v1";
+const CACHE_DB = "kumars-culling-cache";
+const CACHE_STORE = "photos";
+const CACHE_VERSION = "v1"; // change when the measurements change, so old saved results are not reused
+const WORKER_COUNT = Math.max(2, Math.min(8, (navigator.hardwareConcurrency || 4) - 2));
 
 const $ = (id) => document.getElementById(id);
 const els = {
   files: $("files"), folder: $("folder"), picked: $("picked"),
   pickFiles: $("pickFiles"), pickFolder: $("pickFolder"),
   dropPick: $("dropPick"), dropFolder: $("dropFolder"), dropzone: $("dropzone"),
-  workspace: $("workspace"),
+  workspace: $("workspace"), clearCache: $("clearCache"),
   target: $("target"), dup: $("dup"), eye: $("eye"), eyeVal: $("eyeVal"),
   ckSharp: $("ckSharp"), ckExpo: $("ckExpo"), ckEyes: $("ckEyes"), ckDups: $("ckDups"),
   start: $("start"), saveFolder: $("saveFolder"), dlPicks: $("dlPicks"), dlCsv: $("dlCsv"),
+  copyRaw: $("copyRaw"), dlNames: $("dlNames"),
+  selCount: $("selCount"), selAll: $("selAll"), selKeep: $("selKeep"), selReject: $("selReject"),
+  selAuto: $("selAuto"), selClear: $("selClear"),
   sortSel: $("sortSel"),
   statTotal: $("statTotal"), statPicks: $("statPicks"), statDup: $("statDup"), statBad: $("statBad"),
   nAll: $("nAll"), nShort: $("nShort"), nDup: $("nDup"), nBad: $("nBad"), nRej: $("nRej"),
@@ -31,122 +44,109 @@ const els = {
 
 let landmarker = null;
 let landmarkerError = null;
-let lastRows = [];        // every analysed photo, in ranking order
+let lastItems = [];       // every photo read in the last run, with its measurements (input to ranking)
+let lastRows = [];        // every photo, ranked
 let visible = [];         // photos shown in the grid right now
-let selectedIdx = -1;     // index into visible
+let selectedIdx = -1;     // the highlighted photo (keyboard focus), index into visible
 let previewRow = null;    // photo open in the preview, or null
+let previewFullUrl = null;
 let chosen = [];
 let currentFilter = "all";
 let objectUrls = [];
-let skippedNames = [];    // files the last analysis could not read
+let skippedNames = [];    // files the last run could not read
+let running = false;
+const selectedKeys = new Set(); // photos ticked for a bulk action
+let lastClickedIdx = -1;
 
 // ---------- Decisions and shortlist ----------
 // A photo is shortlisted if the photographer kept it, or if it is an automatic pick and not rejected.
 const isShortlisted = (r) => r.decision === "keep" || (r.decision !== "reject" && r.pick);
 const fileKey = (f) => `${f.name}|${f.size}|${f.lastModified}`;
+const isRaw = (file) => RAW_EXT.test(file.name);
+const isJpeg = (file) => /\.(jpe?g)$/i.test(file.name);
+const isSupported = (file) => isJpeg(file) || isRaw(file);
 
 function loadDecisions() {
   try { return JSON.parse(localStorage.getItem(DECISION_KEY)) || {}; } catch (e) { return {}; }
 }
-function persistDecision(r) {
-  const map = loadDecisions();
-  const key = fileKey(r.fileObj);
-  if (r.decision) map[key] = r.decision; else delete map[key];
+function saveDecisions(map) {
   try { localStorage.setItem(DECISION_KEY, JSON.stringify(map)); } catch (e) { /* storage full or blocked */ }
 }
 function setDecision(r, value) {
   r.decision = r.decision === value ? null : value; // pressing the same key again clears it
-  persistDecision(r);
+  const map = loadDecisions();
+  if (r.decision) map[r.key] = r.decision; else delete map[r.key];
+  saveDecisions(map);
   refresh();
   if (previewRow === r) renderPreview();
 }
-
-// ---------- RAW files ----------
-// RAW files are analysed through the JPEG preview each one contains, the same method as rank.py.
-// The original RAW file is what gets saved or exported. RAW is slower than JPEG: the whole file is read first.
-const RAW_EXT = /\.(dng|cr2|nef|nrw|arw|srf|sr2|pef|srw|erf|3fr|iiq)$/i;
-const isRaw = (file) => RAW_EXT.test(file.name);
-
-// Find the JPEG previews in a TIFF-based RAW file by reading its image directories.
-// Returns Blobs, widest preview first.
-function rawPreviews(buffer) {
-  const len = buffer.byteLength;
-  if (len < 8) return [];
-  const bytes = new Uint8Array(buffer);
-  const view = new DataView(buffer);
-  let le;
-  if (bytes[0] === 0x49 && bytes[1] === 0x49) le = true;        // "II": little-endian
-  else if (bytes[0] === 0x4d && bytes[1] === 0x4d) le = false;  // "MM": big-endian
-  else return [];
-  if (view.getUint16(2, le) !== 42) return [];
-
-  // Values of a SHORT or LONG entry, or null for other types or a corrupt entry.
-  const readValues = (p, type, count) => {
-    const unit = type === 3 ? 2 : type === 4 ? 4 : 0;
-    if (!unit || count < 1 || unit * count > len) return null;
-    const start = unit * count <= 4 ? p + 8 : view.getUint32(p + 8, le);
-    if (start + unit * count > len) return null;
-    const out = [];
-    for (let k = 0; k < count; k++) {
-      out.push(unit === 2 ? view.getUint16(start + 2 * k, le) : view.getUint32(start + 4 * k, le));
-    }
-    return out;
-  };
-
-  const found = [];
-  const seen = new Set();
-  const queue = [view.getUint32(4, le)];
-  while (queue.length) {
-    const off = queue.shift();
-    if (seen.has(off) || off + 2 > len) continue;
-    seen.add(off);
-    const n = view.getUint16(off, le);
-    const tags = new Map();
-    for (let k = 0; k < n; k++) {
-      const p = off + 2 + k * 12;
-      if (p + 12 > len) break;
-      const values = readValues(p, view.getUint16(p + 2, le), view.getUint32(p + 4, le));
-      if (values) tags.set(view.getUint16(p, le), values);
-    }
-    const first = (tag) => (tags.has(tag) ? tags.get(tag)[0] : undefined);
-    const width = first(256) || 0; // ImageWidth
-    const addJpeg = (start, length) => {
-      if (start === undefined || length === undefined || start + length > len) return;
-      if (bytes[start] === 0xff && bytes[start + 1] === 0xd8) {
-        found.push({ width, blob: new Blob([bytes.subarray(start, start + length)], { type: "image/jpeg" }) });
-      }
-    };
-    if (first(513) !== undefined && first(514) !== undefined) addJpeg(first(513), first(514));
-    const compression = first(259);
-    if ((compression === 6 || compression === 7) && tags.has(273) && tags.has(279) && tags.get(273).length === 1) {
-      addJpeg(first(273), first(279)); // JPEG in a single strip
-    }
-    if (tags.has(330)) queue.push(...tags.get(330)); // SubIFDs can hold the larger previews
-    const nextPos = off + 2 + n * 12;
-    if (nextPos + 4 <= len) queue.push(view.getUint32(nextPos, le));
+// Set one decision ("keep", "reject", or null for automatic) on many photos at once.
+function setDecisionMany(rows, value) {
+  const map = loadDecisions();
+  for (const r of rows) {
+    r.decision = value;
+    if (value) map[r.key] = value; else delete map[r.key];
   }
-  found.sort((a, b) => b.width - a.width);
-  return found.map((f) => f.blob);
+  saveDecisions(map);
+  refresh();
 }
 
-// Open a photo for analysis. A RAW file opens through its first preview that decodes.
-async function openImage(file) {
-  if (!isRaw(file)) return createImageBitmap(file);
-  const previews = rawPreviews(await file.arrayBuffer());
-  for (const blob of previews) {
-    try {
-      return await createImageBitmap(blob);
-    } catch (err) {
-      // not a usable preview; try the next one
-    }
+// ---------- Saved results (IndexedDB) ----------
+const cacheReady = new Promise((resolve) => {
+  try {
+    const req = indexedDB.open(CACHE_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(CACHE_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+    req.onblocked = () => resolve(null);
+  } catch (e) {
+    resolve(null); // private mode or storage blocked: everything still works, just without saving
   }
-  throw new Error("no embedded JPEG preview in this RAW file");
+});
+const cacheKey = (f) => `${CACHE_VERSION}|${fileKey(f)}`;
+
+// Read many saved results in one transaction. Returns an array with null where nothing is saved.
+function cacheGetMany(db, keys) {
+  if (!db) return Promise.resolve(keys.map(() => null));
+  return new Promise((resolve) => {
+    const out = new Array(keys.length).fill(null);
+    try {
+      const tx = db.transaction(CACHE_STORE, "readonly");
+      const store = tx.objectStore(CACHE_STORE);
+      keys.forEach((k, i) => { const r = store.get(k); r.onsuccess = () => { out[i] = r.result || null; }; });
+      tx.oncomplete = () => resolve(out);
+      tx.onerror = () => resolve(out);
+      tx.onabort = () => resolve(out);
+    } catch (e) {
+      resolve(out);
+    }
+  });
+}
+function cachePut(db, key, value) {
+  if (!db) return Promise.resolve();
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(CACHE_STORE, "readwrite");
+      tx.objectStore(CACHE_STORE).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();   // a full disk only means this photo is read again next time
+      tx.onabort = () => resolve();
+    } catch (e) {
+      resolve();
+    }
+  });
+}
+function cacheClear(db) {
+  if (!db) return Promise.resolve();
+  return new Promise((resolve) => {
+    const tx = db.transaction(CACHE_STORE, "readwrite");
+    tx.objectStore(CACHE_STORE).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
 }
 
 // ---------- File selection ----------
-const isJpeg = (file) => /\.(jpe?g)$/i.test(file.name);
-const isSupported = (file) => isJpeg(file) || isRaw(file);
-
 function setChosen(list) {
   chosen = [...list].filter(isSupported).sort((a, b) => a.name.localeCompare(b.name));
   const count = chosen.length;
@@ -155,14 +155,15 @@ function setChosen(list) {
     ? `${count} photo${count === 1 ? "" : "s"} ready` +
       (rawCount ? ` (${rawCount} RAW: slower; JPEG is faster)` : "")
     : "No JPEG or RAW photos in that selection.";
-  els.start.disabled = count === 0;
+  els.start.disabled = count === 0 || running;
   const skipped = list.length - count;
   els.warn.textContent = skipped ? `${skipped} file(s) skipped: not JPEG or RAW.` : "";
   els.warn.classList.toggle("err", skipped > 0);
   if (count === 0) {
     setProgress(0, 1, "No JPEG or RAW photos in that selection. Choose again.", true);
   } else {
-    setProgress(0, count, `${count} photo(s) selected. Nothing is uploaded: they are read on this computer. Press Start culling.`);
+    setProgress(0, count, `${count} photo(s) selected. Nothing is uploaded: they are read on this computer. ` +
+      "Photos read before in this browser are instant. Press Start culling.");
   }
 }
 
@@ -188,6 +189,13 @@ els.dropzone.addEventListener("drop", (e) => {
 
 els.eye.addEventListener("input", () => (els.eyeVal.textContent = Number(els.eye.value).toFixed(2)));
 
+els.clearCache.addEventListener("click", async () => {
+  if (!confirm("Remove the saved previews and measurements of all photos from this browser? " +
+    "Your photos are not touched. Photos are read again the next time you add them.")) return;
+  await cacheClear(await cacheReady);
+  setProgress(0, 1, "Saved previews removed from this browser.");
+});
+
 // ---------- MediaPipe face model ----------
 async function getLandmarker() {
   if (landmarker || landmarkerError) return landmarker;
@@ -208,104 +216,147 @@ async function getLandmarker() {
   return landmarker;
 }
 
-// ---------- Image decoding and measurements ----------
-async function decodeScaled(file) {
-  const bmp = await openImage(file);
-  const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
-  const w = Math.max(1, Math.round(bmp.width * scale));
-  const h = Math.max(1, Math.round(bmp.height * scale));
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(bmp, 0, 0, w, h);
-  bmp.close();
-  return { canvas, ctx, w, h };
-}
-
-function grayAndStats(ctx, w, h) {
-  const data = ctx.getImageData(0, 0, w, h).data;
-  const gray = new Float32Array(w * h);
-  let clipped = 0;
-  for (let i = 0, p = 0; i < w * h; i++, p += 4) {
-    const g = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-    gray[i] = g;
-    if (g <= 5 || g >= 250) clipped++;
-  }
-  // Variance of the Laplacian (3x3 kernel), over interior pixels.
-  let sum = 0, sumsq = 0, n = 0;
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x;
-      const l = gray[i - w] + gray[i + w] + gray[i - 1] + gray[i + 1] - 4 * gray[i];
-      sum += l;
-      sumsq += l * l;
-      n++;
-    }
-  }
-  const mean = n ? sum / n : 0;
-  const sharpness = n ? sumsq / n - mean * mean : 0;
-  return { sharpness, clipped: clipped / (w * h) };
-}
-
-// 32-point DCT-II basis for the first 8 frequencies, with orthonormal scaling.
-const DCT_BASIS = (() => {
-  const rows = [];
-  for (let u = 0; u < 8; u++) {
-    const alpha = u === 0 ? Math.sqrt(1 / 32) : Math.sqrt(2 / 32);
-    const row = new Float64Array(32);
-    for (let x = 0; x < 32; x++) row[x] = alpha * Math.cos(((2 * x + 1) * u * Math.PI) / 64);
-    rows.push(row);
-  }
-  return rows;
-})();
-
-// 64-bit perceptual hash (boolean array), the same idea as rank.py's dhash_bits.
-function perceptualBits(gray32) {
-  const R = [];
-  for (let u = 0; u < 8; u++) {
-    const r = new Float64Array(32);
-    for (let y = 0; y < 32; y++) {
-      let s = 0;
-      for (let x = 0; x < 32; x++) s += gray32[y * 32 + x] * DCT_BASIS[u][x];
-      r[y] = s;
-    }
-    R.push(r);
-  }
-  const coeffs = new Float64Array(64);
-  for (let u = 0; u < 8; u++) {
-    for (let v = 0; v < 8; v++) {
-      let s = 0;
-      for (let y = 0; y < 32; y++) s += R[u][y] * DCT_BASIS[v][y];
-      coeffs[u * 8 + v] = s;
-    }
-  }
-  const ac = Array.from(coeffs.slice(1)).sort((a, b) => a - b); // 63 values; skip DC term
-  const median = ac[31];
-  return Array.from(coeffs, (c) => c > median);
-}
-
-function perceptualHash(canvas) {
-  const small = document.createElement("canvas");
-  small.width = 32;
-  small.height = 32;
-  const sctx = small.getContext("2d", { willReadFrequently: true });
-  sctx.imageSmoothingQuality = "high";
-  sctx.drawImage(canvas, 0, 0, 32, 32);
-  const d = sctx.getImageData(0, 0, 32, 32).data;
-  const g = new Float64Array(1024);
-  for (let p = 0; p < 1024; p++) {
-    g[p] = 0.299 * d[p * 4] + 0.587 * d[p * 4 + 1] + 0.114 * d[p * 4 + 2];
-  }
-  return perceptualBits(g);
-}
-
 function eyeOpenness(landmarks, eye) {
   const [upper, lower, outer, inner] = eye.map((i) => landmarks[i]);
   const gap = Math.hypot(upper.x - lower.x, upper.y - lower.y);
   const width = Math.hypot(outer.x - inner.x, outer.y - inner.y) + 1e-9;
   return gap / width;
+}
+
+// ---------- Reading photos ----------
+function setProgress(done, total, text, isError = false) {
+  els.progress.hidden = false;
+  const frac = total ? done / total : 0;
+  els.bar.style.width = (frac * 100).toFixed(1) + "%";
+  els.pct.textContent = Math.round(frac * 100) + "%";
+  els.status.textContent = text;
+  els.status.classList.toggle("err", isError);
+}
+
+function formatDuration(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m} min ${s % 60} s` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+function makeItem(file, meta) {
+  const thumbUrl = URL.createObjectURL(meta.thumb);
+  objectUrls.push(thumbUrl);
+  return {
+    file, key: fileKey(file), name: file.name, thumbUrl,
+    sharpness: meta.sharpness, clipped: meta.clipped, hash: meta.hash,
+    eyeOpen: meta.eyeOpen || [], eyesDone: !!meta.eyesDone,
+  };
+}
+
+// Read every photo once: saved results are reused; the rest are decoded by several workers at the same time,
+// and the face model checks eyes on the main thread as each photo arrives. Returns items in file order.
+async function ingest(files, opts) {
+  skippedNames = [];
+  if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined") {
+    throw new Error("this browser cannot read photos in the background. Use a current Chrome, Edge or Safari");
+  }
+  let lm = null;
+  if (opts.checks.eyes) {
+    if (!landmarker) setProgress(0, files.length, "Loading the face-detection model (first run only; needs internet)...");
+    lm = await getLandmarker();
+  }
+
+  setProgress(0, files.length, "Checking for photos already read in this browser...");
+  const db = await cacheReady;
+  const saved = await cacheGetMany(db, files.map(cacheKey));
+  const items = new Array(files.length).fill(null);
+  const todo = [];
+  files.forEach((f, i) => {
+    const meta = saved[i];
+    if (meta && meta.thumb && (!lm || meta.eyesDone)) items[i] = makeItem(f, meta);
+    else todo.push(i);
+  });
+  const fromSaved = files.length - todo.length;
+  if (!todo.length) return items;
+
+  const t0 = performance.now();
+  let done = 0;
+  const report = (name) => {
+    const elapsed = (performance.now() - t0) / 1000;
+    const left = done ? (elapsed / done) * (todo.length - done) : 0;
+    const eta = done >= 3 ? ` · about ${formatDuration(left)} left` : "";
+    const savedNote = fromSaved ? ` (${fromSaved} already saved)` : "";
+    setProgress(fromSaved + done, files.length,
+      `Reading ${fromSaved + done} of ${files.length}${savedNote}${eta}${name ? ": " + name : ""}`);
+  };
+  report("");
+
+  await new Promise((resolve) => {
+    const workers = Array.from({ length: Math.min(WORKER_COUNT, todo.length) }, () => new Worker("worker.js"));
+    const idle = [...workers];
+    let next = 0;
+    let waitingForEyes = 0;
+    let chain = Promise.resolve();
+    const finishOne = (name) => {
+      done++;
+      report(name);
+      if (done === todo.length) {
+        workers.forEach((w) => w.terminate());
+        resolve();
+      }
+    };
+    // Hand photos to idle workers, but not too far ahead of the face model, to limit memory.
+    const pump = () => {
+      while (idle.length && next < todo.length && waitingForEyes < WORKER_COUNT * 2) {
+        const w = idle.pop();
+        const i = todo[next++];
+        w.currentId = i;
+        w.postMessage({ id: i, file: files[i], wantBitmap: !!lm });
+      }
+    };
+    workers.forEach((w) => {
+      w.onmessage = (e) => {
+        const r = e.data;
+        const f = files[r.id];
+        idle.push(w);
+        if (!r.ok) {
+          skippedNames.push(f.name);
+          console.warn("Skipping unreadable file:", f.name, r.error);
+          finishOne(f.name);
+          pump();
+          return;
+        }
+        waitingForEyes++;
+        chain = chain.then(async () => {
+          let eyeOpen = [];
+          if (lm && r.bitmap) {
+            try {
+              const res = lm.detect(r.bitmap);
+              eyeOpen = (res.faceLandmarks || []).map((face) =>
+                Math.min(eyeOpenness(face, LEFT_EYE), eyeOpenness(face, RIGHT_EYE)));
+            } catch (err) {
+              console.warn("Face check failed:", f.name, err);
+            }
+          }
+          if (r.bitmap) r.bitmap.close();
+          const meta = { sharpness: r.sharpness, clipped: r.clipped, hash: r.hash, eyeOpen, eyesDone: !!lm, thumb: r.thumb };
+          await cachePut(db, cacheKey(f), meta);
+          items[r.id] = makeItem(f, meta);
+          waitingForEyes--;
+          finishOne(f.name);
+          pump();
+        });
+        pump();
+      };
+      w.onerror = (e) => {
+        e.preventDefault();
+        const f = files[w.currentId];
+        skippedNames.push(f ? f.name : "a photo");
+        idle.push(w);
+        finishOne(f ? f.name : "");
+        pump();
+      };
+    });
+    pump();
+  });
+  return items;
 }
 
 // ---------- Ranking (same rules as rank.py) ----------
@@ -317,8 +368,16 @@ function percentileRank(values) {
   return ranks;
 }
 
-function groupDuplicates(bitsList, maxDistance) {
-  const n = bitsList.length;
+function popcount32(x) {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  x = (x + (x >>> 4)) & 0x0f0f0f0f;
+  return Math.imul(x, 0x01010101) >>> 24;
+}
+
+// Group photos whose 64-bit hashes differ by at most maxDistance bits.
+function groupDuplicates(hashes, maxDistance) {
+  const n = hashes.length;
   const parent = Array.from({ length: n }, (_, i) => i);
   const find = (x) => {
     while (parent[x] !== x) {
@@ -328,10 +387,9 @@ function groupDuplicates(bitsList, maxDistance) {
     return x;
   };
   for (let i = 0; i < n; i++) {
+    const [alo, ahi] = hashes[i];
     for (let j = i + 1; j < n; j++) {
-      let d = 0;
-      const a = bitsList[i], b = bitsList[j];
-      for (let k = 0; k < 64; k++) if (a[k] !== b[k]) d++;
+      const d = popcount32(alo ^ hashes[j][0]) + popcount32(ahi ^ hashes[j][1]);
       if (d <= maxDistance) {
         const ra = find(i), rb = find(j);
         if (ra !== rb) parent[rb] = ra;
@@ -346,6 +404,7 @@ function rankItems(items, opts) {
   const checks = opts.checks;
   const sharp = items.map((x) => x.sharpness);
   const clip = items.map((x) => x.clipped);
+  const closedOf = items.map((x) => (checks.eyes ? x.eyeOpen.filter((o) => o < opts.eye).length : 0));
   const pSharp = percentileRank(sharp);
   const pClip = percentileRank(clip.map((c) => -c));
   const score = items.map((_, i) => 0.7 * pSharp[i] + 0.3 * pClip[i]);
@@ -356,10 +415,10 @@ function rankItems(items, opts) {
   const flagged = items.map((x, i) =>
     (checks.sharp && sharp[i] < 0.3 * median) ||
     (checks.expo && clip[i] > 0.2) ||
-    (checks.eyes && x.closed > 0));
+    (checks.eyes && closedOf[i] > 0));
 
   const groups = checks.dups
-    ? groupDuplicates(items.map((x) => x.bits), opts.dup)
+    ? groupDuplicates(items.map((x) => x.hash), opts.dup)
     : items.map((_, i) => i);
 
   // Tier: 0 = pick (best good photo in its group), 1 = duplicate, 2 = flagged.
@@ -379,10 +438,11 @@ function rankItems(items, opts) {
 
   const rows = items.map((x, i) => {
     const reasons = [];
+    const faces = x.eyeOpen.length;
     if (tier[i] === 2) {
       if (checks.sharp && sharp[i] < 0.3 * median) reasons.push("Blurry: far softer than the rest of the shoot");
       if (checks.expo && clip[i] > 0.2) reasons.push("Exposure: large blown or crushed areas");
-      if (checks.eyes && x.closed > 0) reasons.push(`Closed eyes on ${x.closed} of ${x.faces} face(s)`);
+      if (checks.eyes && closedOf[i] > 0) reasons.push(`Closed eyes on ${closedOf[i]} of ${faces} face(s)`);
     } else if (tier[i] === 1) {
       reasons.push("Near-duplicate of a stronger frame");
     } else {
@@ -390,16 +450,17 @@ function rankItems(items, opts) {
       reasons.push(size > 1 ? `Best of ${size} similar frames` : "Unique frame, sharp and well exposed");
     }
     return {
-      file: x.file.name,
+      file: x.name,
       fileObj: x.file,
-      url: null,
+      key: x.key,
+      url: x.thumbUrl,
       tier: tier[i],
       group: groups[i],
       score: score[i],
       sharpness: x.sharpness,
       clipped: x.clipped,
-      faces: x.faces,
-      closed: x.closed,
+      faces,
+      closed: closedOf[i],
       flagged: flagged[i],
       reasons,
       decision: null,   // "keep", "reject", or null for automatic
@@ -423,51 +484,43 @@ function rankItems(items, opts) {
   return rows;
 }
 
-// ---------- Analysis ----------
-function setProgress(done, total, text, isError = false) {
-  els.progress.hidden = false;
-  const frac = total ? done / total : 0;
-  els.bar.style.width = (frac * 100).toFixed(1) + "%";
-  els.pct.textContent = Math.round(frac * 100) + "%";
-  els.status.textContent = text;
-  els.status.classList.toggle("err", isError);
+// Rank again from the saved measurements: instant, no photo is read again.
+function rerank() {
+  if (!lastItems.length) return;
+  const opts = readOptions();
+  const keepPreview = previewRow && previewRow.key;
+  lastRows = rankItems(lastItems, opts);
+  const saved = loadDecisions();
+  lastRows.forEach((r) => {
+    const d = saved[r.key];
+    if (d === "keep" || d === "reject") r.decision = d;
+  });
+  refresh();
+  if (keepPreview) {
+    const r = lastRows.find((x) => x.key === keepPreview);
+    if (r) { previewRow = r; renderPreview(); }
+  }
+  const missingEyes = opts.checks.eyes ? lastItems.filter((x) => !x.eyesDone).length : 0;
+  if (missingEyes) {
+    els.warn.textContent = `The eye check has not run on ${missingEyes} photo(s). Press Start culling to run it; ` +
+      "photos already read are not read again.";
+    els.warn.classList.remove("err");
+  }
 }
 
-async function analyze(files, opts) {
-  if (opts.checks.eyes && !landmarker) {
-    setProgress(0, files.length, "Loading the face-detection model (first run only; needs internet)...");
-  }
-  const lm = opts.checks.eyes ? await getLandmarker() : null;
-  const items = [];
-  skippedNames = [];
-  for (let i = 0; i < files.length; i++) {
-    const f = files[i];
-    setProgress(i, files.length, `${isRaw(f) ? "Reading RAW preview" : "Analyzing"} ${i + 1} of ${files.length}: ${f.name}`);
-    try {
-      const { canvas, ctx, w, h } = await decodeScaled(f);
-      const { sharpness, clipped } = grayAndStats(ctx, w, h);
-      const bits = perceptualHash(canvas);
-
-      let faces = 0, closed = 0;
-      if (lm) {
-        const bmp = await createImageBitmap(canvas);
-        const res = lm.detect(bmp);
-        bmp.close();
-        for (const face of res.faceLandmarks || []) {
-          faces++;
-          const openness = Math.min(eyeOpenness(face, LEFT_EYE), eyeOpenness(face, RIGHT_EYE));
-          if (openness < opts.eye) closed++;
-        }
-      }
-      items.push({ file: f, sharpness, clipped, bits, faces, closed });
-    } catch (err) {
-      skippedNames.push(f.name);
-      console.warn("Skipping unreadable file:", f.name, err);
-    }
-    if (i % 5 === 4) await new Promise((r) => setTimeout(r, 0)); // keep the page responsive
-  }
-  return items;
+let rerankTimer = null;
+function scheduleRerank() {
+  if (!lastItems.length || running) return;
+  clearTimeout(rerankTimer);
+  rerankTimer = setTimeout(() => {
+    rerank();
+    els.status.textContent = `Re-ranked with the new settings: ${lastRows.length} photos, ` +
+      `${lastRows.filter(isShortlisted).length} shortlisted.`;
+  }, 200);
 }
+els.target.addEventListener("input", scheduleRerank);
+els.eye.addEventListener("input", scheduleRerank);
+[els.dup, els.ckSharp, els.ckExpo, els.ckEyes, els.ckDups].forEach((el) => el.addEventListener("change", scheduleRerank));
 
 // ---------- Views ----------
 function clearObjectUrls() {
@@ -500,17 +553,22 @@ function updateStats(rows) {
   els.nDup.textContent = dup;
   els.nBad.textContent = bad;
   els.nRej.textContent = rej;
-  els.saveFolder.disabled = short === 0 || !("showDirectoryPicker" in window);
-  els.saveFolder.title = "showDirectoryPicker" in window
+  const canPickFolder = "showDirectoryPicker" in window;
+  els.saveFolder.disabled = short === 0 || !canPickFolder;
+  els.saveFolder.title = canPickFolder
     ? "Save the shortlisted photos into a folder you choose"
     : "Folder saving needs Chrome or Edge. Use Export shortlist (ZIP) instead.";
+  els.copyRaw.disabled = short === 0 || !canPickFolder;
+  els.copyRaw.title = canPickFolder
+    ? "Choose your RAW folder: the RAW files with the same names as the shortlist are copied into a new SHORTLISTED_RAW folder inside it"
+    : "Copying RAW files needs Chrome or Edge. Use Export names list instead.";
   els.dlPicks.disabled = short === 0;
+  els.dlNames.disabled = short === 0;
   els.dlCsv.disabled = rows.length === 0;
 }
 
 function computeVisible() {
-  const f = currentFilter;
-  let list = lastRows.filter((r) => matchesFilter(r, f));
+  let list = lastRows.filter((r) => matchesFilter(r, currentFilter));
   if (els.sortSel.value === "name") list = [...list].sort((a, b) => a.file.localeCompare(b.file));
   visible = list;
   if (selectedIdx >= visible.length) selectedIdx = visible.length - 1;
@@ -518,7 +576,8 @@ function computeVisible() {
 
 function makeCard(r, idx) {
   const card = document.createElement("div");
-  card.className = `card t${r.tier}` + (idx === selectedIdx ? " selected" : "") + (r.decision === "reject" ? " is-rej" : "");
+  card.className = `card t${r.tier}` + (idx === selectedIdx ? " selected" : "") +
+    (r.decision === "reject" ? " is-rej" : "") + (selectedKeys.has(r.key) ? " ticked" : "");
   card.setAttribute("role", "button");
   card.tabIndex = 0;
 
@@ -526,9 +585,17 @@ function makeCard(r, idx) {
   thumb.className = "thumb";
   const img = document.createElement("img");
   img.loading = "lazy";
+  img.decoding = "async";
   img.alt = "";
   img.src = r.url;
-  thumb.append(img);
+  const tick = document.createElement("input");
+  tick.type = "checkbox";
+  tick.className = "tick";
+  tick.checked = selectedKeys.has(r.key);
+  tick.title = "Select for a bulk action (Space). Shift-click selects a range.";
+  tick.setAttribute("aria-label", `Select ${r.file}`);
+  tick.addEventListener("click", (e) => { e.stopPropagation(); toggleSelect(idx, e.shiftKey); });
+  thumb.append(img, tick);
 
   const body = document.createElement("div");
   body.className = "body";
@@ -585,24 +652,72 @@ function renderGrid() {
 
 function selectRow(idx) {
   selectedIdx = idx;
-  document.querySelectorAll(".card").forEach((c, i) => c.classList.toggle("selected", i === idx));
-  const el = document.querySelectorAll(".card")[idx];
-  if (el) el.scrollIntoView({ block: "nearest" });
+  const cards = els.results.querySelectorAll(".card");
+  cards.forEach((c, i) => c.classList.toggle("selected", i === idx));
+  if (cards[idx]) cards[idx].scrollIntoView({ block: "nearest" });
 }
 
 function refresh() {
   updateStats(lastRows);
   computeVisible();
   renderGrid();
-  if (lastRows.length) {
+  updateSelectionUi();
+  if (lastRows.length && !running) {
     const short = lastRows.filter(isShortlisted).length;
-    els.status.textContent = `Done. ${lastRows.length} photos ranked, ${short} shortlisted.`;
+    els.status.textContent = `${lastRows.length} photos ranked, ${short} shortlisted.`;
   }
 }
 
 function refreshTabCounts() {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.filter === currentFilter));
 }
+
+// ---------- Selecting many photos ----------
+function toggleSelect(idx, range) {
+  const r = visible[idx];
+  if (!r) return;
+  if (range && lastClickedIdx >= 0 && lastClickedIdx < visible.length) {
+    const a = Math.min(lastClickedIdx, idx);
+    const b = Math.max(lastClickedIdx, idx);
+    for (let i = a; i <= b; i++) selectedKeys.add(visible[i].key);
+  } else if (selectedKeys.has(r.key)) {
+    selectedKeys.delete(r.key);
+  } else {
+    selectedKeys.add(r.key);
+  }
+  lastClickedIdx = idx;
+  updateSelectionUi();
+}
+
+function selectedRows() {
+  return lastRows.filter((r) => selectedKeys.has(r.key));
+}
+
+function updateSelectionUi() {
+  const n = selectedRows().length;
+  els.selCount.textContent = n ? `${n} selected` : "None selected";
+  [els.selKeep, els.selReject, els.selAuto, els.selClear].forEach((b) => (b.disabled = n === 0));
+  els.selAll.disabled = visible.length === 0;
+  els.results.querySelectorAll(".card").forEach((c, i) => {
+    const on = !!visible[i] && selectedKeys.has(visible[i].key);
+    c.classList.toggle("ticked", on);
+    const t = c.querySelector(".tick");
+    if (t) t.checked = on;
+  });
+}
+
+els.selAll.addEventListener("click", () => {
+  visible.forEach((r) => selectedKeys.add(r.key));
+  updateSelectionUi();
+});
+els.selClear.addEventListener("click", () => {
+  selectedKeys.clear();
+  lastClickedIdx = -1;
+  updateSelectionUi();
+});
+els.selKeep.addEventListener("click", () => setDecisionMany(selectedRows(), "keep"));
+els.selReject.addEventListener("click", () => setDecisionMany(selectedRows(), "reject"));
+els.selAuto.addEventListener("click", () => setDecisionMany(selectedRows(), null));
 
 // ---------- Preview ----------
 function openPreview(r) {
@@ -611,9 +726,25 @@ function openPreview(r) {
   renderPreview();
 }
 
+// The full-size photo for the preview. RAW files show their embedded preview. Null if it cannot be shown.
+async function fullImageUrl(r) {
+  if (previewFullUrl) {
+    URL.revokeObjectURL(previewFullUrl);
+    previewFullUrl = null;
+  }
+  let blob = r.fileObj;
+  if (RAW_EXT.test(r.file)) {
+    try { blob = rawPreviews(await r.fileObj.arrayBuffer())[0] || null; } catch (e) { blob = null; }
+  }
+  if (!blob) return null;
+  previewFullUrl = URL.createObjectURL(blob);
+  return previewFullUrl;
+}
+
 function renderPreview() {
   const r = previewRow;
-  els.modalImg.src = r.url;
+  els.modalImg.src = r.url; // the small thumbnail shows at once, the full photo replaces it when ready
+  fullImageUrl(r).then((url) => { if (url && previewRow === r) els.modalImg.src = url; });
   els.modalName.textContent = r.file;
   const items = [
     ["Result", `${TIER_NAMES[r.tier]} · #${r.rank}`],
@@ -637,13 +768,8 @@ function renderPreview() {
     li.textContent = text;
     return li;
   }));
-  updatePreviewDecision();
-}
-
-function updatePreviewDecision() {
-  if (!previewRow) return;
-  els.modalKeep.classList.toggle("on", previewRow.decision === "keep");
-  els.modalReject.classList.toggle("on", previewRow.decision === "reject");
+  els.modalKeep.classList.toggle("on", r.decision === "keep");
+  els.modalReject.classList.toggle("on", r.decision === "reject");
 }
 
 function closePreview() {
@@ -664,7 +790,6 @@ function stepPreview(delta) {
 // ---------- Guide ----------
 // The guide opens on a first visit and from the "How to use" button. Closing it on a first visit remembers that.
 const helpEl = $("help");
-const GUIDE_KEY = "kumars-culling-guide-seen-v1";
 function openHelp() { helpEl.classList.add("show"); }
 function closeHelp() {
   if (!helpEl.classList.contains("show")) return;
@@ -683,9 +808,9 @@ els.modalReject.addEventListener("click", () => previewRow && setDecision(previe
 els.modalPrev.addEventListener("click", () => stepPreview(-1));
 els.modalNext.addEventListener("click", () => stepPreview(1));
 
-// Keyboard: K keep, X reject, arrows move, Enter opens, Esc closes.
+// Keyboard: K keep, X reject, Space tick for a bulk action, arrows move, Enter opens, Esc closes.
 document.addEventListener("keydown", (e) => {
-  if (e.target.matches && e.target.matches("input, select, textarea")) return;
+  if (e.target.matches && e.target.matches("input:not(.tick), select, textarea")) return;
   if (e.key === "Escape") { closeHelp(); closePreview(); return; }
   if (helpEl.classList.contains("show")) return; // no culling keys while the guide is open
   if (!visible.length || !els.workspace.classList.contains("show")) return;
@@ -693,7 +818,10 @@ document.addEventListener("keydown", (e) => {
   const key = e.key.toLowerCase();
   if (key === "k") { e.preventDefault(); setDecision(current, "keep"); }
   else if (key === "x") { e.preventDefault(); setDecision(current, "reject"); }
-  else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+  else if (e.key === " " && !previewRow) {
+    e.preventDefault();
+    toggleSelect(selectedIdx < 0 ? 0 : selectedIdx, e.shiftKey);
+  } else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
     e.preventDefault();
     if (previewRow) stepPreview(1); else selectRow(Math.min(visible.length - 1, Math.max(0, selectedIdx + 1)));
   } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
@@ -708,6 +836,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
   tab.addEventListener("click", () => {
     currentFilter = tab.dataset.filter;
     selectedIdx = -1;
+    lastClickedIdx = -1;
     refreshTabCounts();
     refresh();
   });
@@ -762,6 +891,86 @@ els.saveFolder.addEventListener("click", async () => {
   }
 });
 
+// A folder name inside dir that does not exist yet: base, then "base 2", "base 3" ... Nothing is overwritten.
+async function freeFolderName(dir, base) {
+  for (let n = 1; n < 1000; n++) {
+    const name = n === 1 ? base : `${base} ${n}`;
+    try {
+      await dir.getDirectoryHandle(name);
+    } catch (e) {
+      if (e.name === "NotFoundError") return name;
+      if (e.name !== "TypeMismatchError") throw e; // a file with that name: try the next name
+    }
+  }
+  throw new Error(`too many ${base} folders`);
+}
+
+// Copy the RAW files that match the shortlist (same file name, any RAW extension) into a new
+// SHORTLISTED_RAW folder inside the RAW folder. The RAW files are copied, never moved or changed.
+els.copyRaw.addEventListener("click", async () => {
+  const list = shortlistRows();
+  if (!list.length) return;
+  if (!("showDirectoryPicker" in window)) {
+    setProgress(0, 1, "Copying RAW files needs Chrome or Edge on a computer. Use Export names list instead.", true);
+    return;
+  }
+  let rawDir;
+  setProgress(0, 1, "Choose the folder that holds the RAW files of this shoot...");
+  try {
+    rawDir = await window.showDirectoryPicker({ id: "kumars-raw", mode: "readwrite" });
+  } catch (e) {
+    if (e && e.name === "AbortError") setProgress(0, 1, "RAW copy cancelled.");
+    else setProgress(0, 1, "Could not open that folder: " + (e && e.message), true);
+    return;
+  }
+  els.warn.textContent = "";
+  els.warn.classList.remove("err");
+  try {
+    setProgress(0, 1, `Looking for RAW files in "${rawDir.name}"...`);
+    const rawByStem = new Map();
+    for await (const handle of rawDir.values()) {
+      if (handle.kind === "file" && ANY_RAW_EXT.test(handle.name)) {
+        const stem = stemOf(handle.name);
+        if (!rawByStem.has(stem)) rawByStem.set(stem, handle);
+      }
+    }
+    const { matched, missing } = matchRaw(list, rawByStem);
+    if (!matched.length) {
+      setProgress(0, 1, `No matching RAW files in "${rawDir.name}". RAW names must match the photo names, ` +
+        "for example DSC01234.jpg and DSC01234.ARW.", true);
+      return;
+    }
+    const position = new Map(list.map((r, i) => [r, i]));
+    const outName = await freeFolderName(rawDir, "SHORTLISTED_RAW");
+    const outDir = await rawDir.getDirectoryHandle(outName, { create: true });
+    for (let i = 0; i < matched.length; i++) {
+      const { row, raw } = matched[i];
+      setProgress(i, matched.length, `Copying RAW ${i + 1} of ${matched.length}: ${raw.name}`);
+      const out = await outDir.getFileHandle(shortlistName(position.get(row), raw.name), { create: true });
+      const writable = await out.createWritable();
+      await writable.write(await raw.getFile());
+      await writable.close();
+    }
+    setProgress(matched.length, matched.length,
+      `Copied ${matched.length} RAW file(s) into "${rawDir.name}/${outName}".`);
+    if (missing.length) {
+      const shown = missing.slice(0, 8).map((r) => r.file).join(", ") + (missing.length > 8 ? " and more" : "");
+      els.warn.textContent = `${missing.length} shortlisted photo(s) have no RAW file with the same name: ${shown}.`;
+      els.warn.classList.add("err");
+    }
+  } catch (err) {
+    setProgress(0, 1, "RAW copy stopped: " + err.message, true);
+    console.error(err);
+  }
+});
+
+els.dlNames.addEventListener("click", () => {
+  const list = shortlistRows();
+  if (!list.length) return;
+  saveBlob(new Blob([list.map((r) => r.file).join("\n") + "\n"], { type: "text/plain" }), "shortlist-names.txt");
+  setProgress(1, 1, `Names list ready: ${list.length} file name(s) saved as shortlist-names.txt.`);
+});
+
 els.dlPicks.addEventListener("click", async () => {
   const list = shortlistRows();
   if (!list.length) return;
@@ -807,14 +1016,19 @@ function readOptions() {
 }
 
 els.start.addEventListener("click", async () => {
-  if (!chosen.length) return;
+  if (!chosen.length || running) return;
+  running = true;
   const opts = readOptions();
   const files = chosen;
+  const t0 = performance.now();
 
   clearObjectUrls();
+  lastItems = [];
   lastRows = [];
   visible = [];
   selectedIdx = -1;
+  lastClickedIdx = -1;
+  selectedKeys.clear();
   currentFilter = "all";
   refreshTabCounts();
   updateStats([]);
@@ -826,35 +1040,30 @@ els.start.addEventListener("click", async () => {
   setProgress(0, files.length, `Starting with ${files.length} photo(s)...`);
 
   try {
-    const items = await analyze(files, opts);
+    const items = await ingest(files, opts);
+    lastItems = items.filter(Boolean);
     if (skippedNames.length) {
       els.warn.classList.add("err");
       const shown = skippedNames.slice(0, 5).join(", ") + (skippedNames.length > 5 ? " and more" : "");
       els.warn.textContent = [els.warn.textContent, `Skipped ${skippedNames.length} file(s) that could not be read: ${shown}.`]
         .filter(Boolean).join(" ");
     }
-    if (!items.length) {
+    if (!lastItems.length) {
       setProgress(0, 1, "No readable photos. Check the file types, then try again.", true);
       return;
     }
-    setProgress(items.length, items.length, "Ranking photos...");
-    lastRows = rankItems(items, opts);
-
-    // Restore decisions the photographer made earlier on these same files.
-    const saved = loadDecisions();
-    lastRows.forEach((r) => {
-      r.url = URL.createObjectURL(r.fileObj);
-      objectUrls.push(r.url);
-      const d = saved[fileKey(r.fileObj)];
-      if (d === "keep" || d === "reject") r.decision = d;
-    });
-
-    refresh();
-    setProgress(items.length, items.length, `Done. ${lastRows.length} photos ranked, ${shortlistRows().length} shortlisted.`);
+    setProgress(lastItems.length, lastItems.length, "Ranking photos...");
+    running = false;
+    rerank();
+    const secs = (performance.now() - t0) / 1000;
+    setProgress(lastItems.length, lastItems.length,
+      `Done in ${formatDuration(secs)}. ${lastRows.length} photos ranked, ${shortlistRows().length} shortlisted. ` +
+      "Change any setting to re-rank instantly.");
   } catch (err) {
     setProgress(0, 1, "Something went wrong: " + err.message, true);
     console.error(err);
   } finally {
+    running = false;
     els.start.disabled = chosen.length === 0;
   }
 });
