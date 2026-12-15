@@ -7,232 +7,286 @@
 <style>
   /* BRAND COLOURS: placeholder palette. Replace these values with the KUMARSPHOTO colours. */
   :root {
-    --bg: #0e1116; --panel: #161b22; --panel2: #1c222b; --line: #2a313c;
-    --text: #e6edf3; --muted: #8b96a5; --accent: #3b82f6; --accent2: #60a5fa;
-    --pick: #22c55e; --dup: #f59e0b; --bad: #ef4444; --rej: #6b7280;
+    --bg: #0a0c10; --bg2: #0f1218; --panel: rgba(22, 26, 34, .82); --panel-solid: #161a22; --panel2: #1d222c;
+    --line: rgba(255, 255, 255, .08); --line2: rgba(255, 255, 255, .14);
+    --text: #eef1f6; --muted: #8e97a6; --faint: #5d6675;
+    --accent: #7c6cff; --accent2: #a59bff; --accent-grad: linear-gradient(135deg, #7c6cff 0%, #4fa3ff 100%);
+    --pick: #34d399; --dup: #fbbf24; --bad: #f87171; --rej: #6b7280;
+    --radius: 14px; --shadow: 0 10px 30px rgba(0, 0, 0, .35);
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
-    background: var(--bg); color: var(--text); font-size: 14px;
-    display: flex; flex-direction: column; overflow: hidden;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 600px at 75% -10%, rgba(124, 108, 255, .12), transparent 60%),
+                radial-gradient(900px 500px at -10% 110%, rgba(79, 163, 255, .08), transparent 60%), var(--bg);
+    color: var(--text); font-size: 14px; display: flex; flex-direction: column; overflow: hidden;
+    -webkit-font-smoothing: antialiased;
   }
   button, input, select { font: inherit; color: inherit; }
+  kbd { background: var(--panel2); border: 1px solid var(--line2); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; font-size: 11px; font-family: inherit; }
+  code { background: var(--panel2); padding: 1px 5px; border-radius: 5px; font-size: 12.5px; }
 
+  /* Header */
   header {
-    height: 56px; flex: 0 0 56px; display: flex; align-items: center; gap: 14px;
-    padding: 0 18px; background: var(--panel); border-bottom: 1px solid var(--line);
+    height: 60px; flex: 0 0 60px; display: flex; align-items: center; gap: 12px; padding: 0 20px;
+    background: rgba(10, 12, 16, .7); backdrop-filter: blur(14px); border-bottom: 1px solid var(--line); z-index: 2;
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: .2px; }
-  .brand svg { width: 26px; height: 26px; }
-  .brand-sub { font-weight: 500; color: var(--accent2); margin-left: 2px; }
-  .brand small { font-weight: 500; color: var(--muted); font-size: 12px; margin-left: 4px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 15px; letter-spacing: .4px; }
+  .brand .logo { width: 30px; height: 30px; border-radius: 9px; background: var(--accent-grad); display: grid; place-items: center; box-shadow: 0 4px 14px rgba(124,108,255,.45); }
+  .brand .logo svg { width: 18px; height: 18px; }
+  .brand-sub { font-weight: 600; color: var(--accent2); }
   .spacer { flex: 1; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px;
-    background: var(--panel2); border: 1px solid var(--line); color: var(--muted); font-size: 12px;
+  .pill { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px; background: rgba(52,211,153,.08); border: 1px solid rgba(52,211,153,.25); color: #9ee6c7; font-size: 12px; }
+  .pill i { width: 7px; height: 7px; border-radius: 50%; background: var(--pick); box-shadow: 0 0 8px var(--pick); }
+
+  /* Steps */
+  .steps { display: flex; gap: 6px; list-style: none; margin: 0; padding: 0; counter-reset: s; }
+  .steps li { counter-increment: s; display: flex; align-items: center; gap: 7px; padding: 5px 11px 5px 6px; border-radius: 999px; color: var(--faint); font-size: 12.5px; font-weight: 600; border: 1px solid transparent; }
+  .steps li::before { content: counter(s); width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; background: var(--panel2); color: var(--muted); }
+  .steps li.active { color: var(--text); background: rgba(124,108,255,.12); border-color: rgba(124,108,255,.35); }
+  .steps li.active::before { background: var(--accent-grad); color: #fff; }
+  .steps li.done { color: var(--muted); }
+  .steps li.done::before { content: "✓"; background: rgba(52,211,153,.18); color: var(--pick); }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 13px; border-radius: 10px;
+    border: 1px solid var(--line2); background: var(--panel2); cursor: pointer; font-weight: 600; font-size: 13px;
+    white-space: nowrap; transition: background .15s, border-color .15s, transform .1s, box-shadow .15s;
   }
-  .pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--pick); display: inline-block; }
+  .btn:hover:not(:disabled) { border-color: rgba(255,255,255,.24); background: #252b37; }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn.primary { background: var(--accent-grad); border-color: transparent; color: #fff; box-shadow: 0 6px 18px rgba(124,108,255,.35); }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.1); background: var(--accent-grad); }
+  .btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .btn.ghost:hover:not(:disabled) { color: var(--text); background: var(--panel2); }
+  .btn.block { width: 100%; }
+  .btn.keep.on { background: rgba(52,211,153,.16); border-color: var(--pick); color: var(--pick); }
+  .btn.reject.on { background: rgba(248,113,113,.16); border-color: var(--bad); color: var(--bad); }
+  .btn:disabled { opacity: .4; cursor: default; box-shadow: none; }
+  .btn.link { background: none; border: none; color: var(--muted); font-size: 12px; padding: 4px 0; text-decoration: underline; justify-content: flex-start; }
+  .btn-row { display: flex; gap: 8px; margin-top: 8px; }
+  .btn-row .btn { flex: 1; }
 
   .layout { flex: 1; display: flex; min-height: 0; }
 
-  aside {
-    width: 300px; flex: 0 0 300px; background: var(--panel); border-right: 1px solid var(--line);
-    overflow-y: auto; padding: 16px 16px 24px;
-  }
-  .section { margin-bottom: 22px; }
-  .section h3 {
-    margin: 0 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .9px; color: var(--muted); font-weight: 700;
-  }
-  .btn {
-    display: inline-flex; align-items: center; justify-content: center; gap: 8px; width: 100%;
-    padding: 9px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2);
-    cursor: pointer; font-weight: 600; font-size: 13px; white-space: nowrap;
-  }
-  .btn:hover:not(:disabled) { border-color: #3b4453; background: #222a35; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn.primary:hover:not(:disabled) { background: var(--accent2); border-color: var(--accent2); }
-  .btn.keep.on { background: rgba(34,197,94,.18); border-color: var(--pick); color: var(--pick); }
-  .btn.reject.on { background: rgba(239,68,68,.18); border-color: var(--bad); color: var(--bad); }
-  .btn:disabled { opacity: .45; cursor: default; }
-  .btn-row { display: flex; gap: 8px; margin-top: 8px; }
-  .btn-row .btn { width: auto; flex: 1; }
-  .chosen { color: var(--muted); font-size: 12.5px; margin: 8px 0 0; }
-
+  /* Sidebar */
+  aside { width: 296px; flex: 0 0 296px; overflow-y: auto; padding: 16px; border-right: 1px solid var(--line); background: rgba(12, 14, 19, .6); }
+  .card-s { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; margin-bottom: 12px; }
+  .card-s h3 { margin: 0 0 12px; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); font-weight: 700; }
   .field { margin-bottom: 14px; }
-  .field label { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 6px; }
-  .field label span { color: var(--muted); }
-  .field small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 5px; line-height: 1.4; }
-  input[type=number], select {
-    width: 100%; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; outline: none;
+  .field:last-child { margin-bottom: 0; }
+  .field label { display: flex; justify-content: space-between; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  .field label span { color: var(--muted); font-weight: 500; }
+  .field input[type=number], .field select, .toolbar select {
+    width: 100%; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line2); background: var(--bg2); outline: none;
   }
-  input[type=number]:focus, select:focus { border-color: var(--accent); }
-  input[type=range] { width: 100%; accent-color: var(--accent); }
-  .check { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; cursor: pointer; }
-  .check:hover { background: var(--panel2); }
-  .check input { accent-color: var(--accent); width: 15px; height: 15px; }
-  .check b { font-weight: 600; }
+  .field input[type=number]:focus, .field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(124,108,255,.2); }
+  .field input[type=range] { width: 100%; accent-color: var(--accent); }
+  .field small { display: block; color: var(--muted); font-size: 11.5px; margin-top: 6px; line-height: 1.45; }
+  .check { display: flex; gap: 10px; align-items: flex-start; padding: 7px 0; cursor: pointer; font-size: 13px; }
+  .check input { margin-top: 2px; accent-color: var(--accent); width: 15px; height: 15px; }
   .check em { display: block; font-style: normal; color: var(--muted); font-size: 11.5px; }
+  .chosen { color: var(--muted); font-size: 12px; margin: 10px 0 0; line-height: 1.45; }
+  .side-note { display: block; color: var(--muted); font-size: 11.5px; margin-top: 8px; line-height: 1.45; }
+  #sessionNote { color: #9ee6c7; }
 
-  main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
+  main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+
+  /* Drop zone */
   .dropzone {
-    flex: 1; margin: 28px; border: 2px dashed #2f3845; border-radius: 16px;
+    flex: 1; margin: 24px; border: 1.5px dashed rgba(165,155,255,.35); border-radius: 22px;
     display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 40px;
-    background: radial-gradient(ellipse at center, #141a23 0%, var(--bg) 70%);
+    background: radial-gradient(ellipse at center, rgba(124,108,255,.08) 0%, transparent 65%); transition: border-color .2s, background .2s;
   }
-  .dropzone.over { border-color: var(--accent); background: #101a2a; }
-  .dropzone svg { width: 64px; height: 64px; color: var(--accent2); margin-bottom: 14px; }
-  .dropzone h2 { margin: 0 0 8px; font-size: 22px; }
-  .dropzone p { margin: 0 0 20px; color: var(--muted); max-width: 520px; line-height: 1.5; }
-  .dropzone .btn { width: auto; padding: 10px 18px; }
+  .dropzone.over { border-color: var(--accent2); background: radial-gradient(ellipse at center, rgba(124,108,255,.18) 0%, transparent 70%); }
+  .dropzone .icon { width: 76px; height: 76px; border-radius: 22px; background: var(--accent-grad); display: grid; place-items: center; margin-bottom: 20px; box-shadow: 0 14px 40px rgba(124,108,255,.4); }
+  .dropzone .icon svg { width: 36px; height: 36px; color: #fff; }
+  .dropzone h2 { margin: 0 0 8px; font-size: 26px; letter-spacing: -.3px; }
+  .dropzone p { margin: 0 0 22px; color: var(--muted); max-width: 500px; line-height: 1.55; }
+  .dropzone .btn { padding: 11px 20px; font-size: 14px; }
   .dropzone .btn-row { justify-content: center; }
-  .hint { margin-top: 18px; font-size: 12px; color: var(--muted); }
+  .dropzone .btn-row .btn { flex: 0 0 auto; }
+  .flow { display: flex; gap: 10px; margin-top: 26px; flex-wrap: wrap; justify-content: center; }
+  .flow div { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; font-size: 12.5px; color: var(--muted); max-width: 190px; text-align: left; }
+  .flow b { display: block; color: var(--text); font-size: 13px; margin-bottom: 2px; }
+  .hint { margin-top: 18px; font-size: 12px; color: var(--faint); }
 
   .workspace { flex: 1; display: none; flex-direction: column; min-height: 0; }
   .workspace.show { display: flex; }
 
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 18px 22px 0; }
-  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
-  .stat .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .6px; }
-  .stat .value { font-size: 26px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
-  .stat.pick .value { color: var(--pick); }
-  .stat.dup .value { color: var(--dup); }
-  .stat.bad .value { color: var(--bad); }
+  /* Progress */
+  .progress { margin: 14px 20px 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 16px; }
+  .progress .top { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--text); margin-bottom: 9px; }
+  .progress #pct { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar { height: 6px; background: rgba(255,255,255,.06); border-radius: 999px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0%; background: var(--accent-grad); border-radius: 999px; transition: width .2s; }
+  .warn { color: #fcd34d; font-size: 12.5px; margin-top: 8px; line-height: 1.45; }
+  .warn:empty { display: none; }
+  .warn.err, .progress .top .err { color: var(--bad); }
 
-  .progress {
-    margin: 14px 22px 0; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px;
-  }
-  .progress .top { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
-  .bar { height: 8px; background: #0b0e13; border-radius: 999px; overflow: hidden; border: 1px solid var(--line); }
-  .bar > div { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .2s; }
-  .warn { color: #fbbf24; font-size: 12.5px; margin-top: 8px; min-height: 0; }
-  .warn.err, .progress .top .err { color: #f87171; }
+  /* Stats */
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 14px 20px 0; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 16px; position: relative; overflow: hidden; }
+  .stat::after { content: ""; position: absolute; inset: auto 0 0 0; height: 2px; background: var(--line2); }
+  .stat.pick::after { background: var(--pick); } .stat.dup::after { background: var(--dup); } .stat.bad::after { background: var(--bad); }
+  .stat .label { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .7px; font-weight: 600; }
+  .stat .value { font-size: 26px; font-weight: 800; margin-top: 2px; font-variant-numeric: tabular-nums; letter-spacing: -.5px; }
+  .stat.pick .value { color: var(--pick); } .stat.dup .value { color: var(--dup); } .stat.bad .value { color: var(--bad); }
 
-  .toolbar { display: flex; align-items: center; gap: 12px; padding: 14px 22px 10px; flex-wrap: wrap; }
-  .tabs { display: flex; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 3px; }
-  .tab {
-    padding: 6px 12px; border-radius: 7px; border: 0; background: transparent; cursor: pointer; color: var(--muted); font-weight: 600; font-size: 13px;
-  }
-  .tab.active { background: var(--panel2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
-  .tab .n { color: var(--muted); font-weight: 500; margin-left: 4px; }
-  .toolbar select { width: auto; padding: 6px 10px; }
+  /* Toolbar */
+  .toolbar { display: flex; align-items: center; gap: 10px; padding: 14px 20px 8px; flex-wrap: wrap; }
+  .tabs { display: flex; background: var(--panel); border: 1px solid var(--line); border-radius: 11px; padding: 3px; }
+  .tab { padding: 6px 12px; border-radius: 8px; border: 0; background: transparent; cursor: pointer; color: var(--muted); font-weight: 600; font-size: 13px; }
+  .tab.active { background: var(--panel2); color: var(--text); box-shadow: inset 0 0 0 1px var(--line2); }
+  .tab .n { color: var(--faint); font-weight: 600; margin-left: 4px; }
+  .toolbar select { width: auto; padding: 7px 10px; }
   #summary { color: var(--muted); font-size: 12.5px; }
   .toolbar .spacer { flex: 1; }
-  .toolbar .btn { width: auto; padding: 7px 12px; }
+  .exports { display: flex; gap: 8px; flex-wrap: wrap; }
   .keys { color: var(--muted); font-size: 12px; }
-  kbd { background: var(--panel2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; font-size: 11px; font-family: inherit; }
 
-  .grid-wrap { flex: 1; overflow-y: auto; padding: 4px 22px 22px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
-  .selbar { display: flex; align-items: center; gap: 8px; padding: 0 22px 10px; flex-wrap: wrap; font-size: 13px; }
-  .selbar #selCount { color: var(--text); font-weight: 600; min-width: 100px; }
-  .selbar .btn { width: auto; padding: 6px 11px; font-size: 12.5px; }
-  .card { content-visibility: auto; contain-intrinsic-size: auto 300px; }
-  .card .thumb { position: relative; }
-  .card .tick { position: absolute; top: 8px; left: 8px; width: 20px; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
-  .grid .card.ticked { border-color: var(--accent2); box-shadow: 0 0 0 2px rgba(96,165,250,.5); }
-  .side-note { display: block; color: var(--muted); font-size: 11.5px; margin-top: 8px; line-height: 1.4; }
-  .btn.link { background: none; border: none; color: var(--muted); font-size: 12px; padding: 6px 0; text-align: left; text-decoration: underline; }
+  /* Selection bar */
+  .selbar { display: flex; align-items: center; gap: 8px; margin: 0 20px 10px; padding: 7px 10px; flex-wrap: wrap; font-size: 13px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+  .selbar #selCount { font-weight: 700; min-width: 96px; padding-left: 4px; }
+  .selbar .btn { padding: 6px 11px; font-size: 12.5px; }
+  .selbar .keys { margin-left: auto; }
+
+  /* Grid */
+  .grid-wrap { flex: 1; overflow-y: auto; padding: 4px 20px 24px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 14px; }
   .card {
-    position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
-    cursor: pointer; text-align: left; padding: 0; transition: transform .12s, border-color .12s, opacity .12s;
+    position: relative; background: var(--panel-solid); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden;
+    cursor: pointer; transition: transform .14s, border-color .14s, box-shadow .14s, opacity .14s;
+    content-visibility: auto; contain-intrinsic-size: auto 300px;
   }
-  .card:hover { transform: translateY(-2px); border-color: #3b4453; }
-  .card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(59,130,246,.35); }
-  .card.is-rej { opacity: .5; }
-  .card .thumb { aspect-ratio: 4 / 3; background: #0b0e13; overflow: hidden; }
-  .card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .card:hover { transform: translateY(-3px); border-color: var(--line2); box-shadow: var(--shadow); }
+  .card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(124,108,255,.45); }
+  .grid .card.ticked { border-color: var(--accent2); box-shadow: 0 0 0 2px rgba(165,155,255,.55); }
+  .card.is-rej { opacity: .45; }
+  .card .thumb { position: relative; aspect-ratio: 3 / 2; background: #050608; overflow: hidden; }
+  .card img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .3s; }
+  .card:hover img { transform: scale(1.03); }
+  .card .tick { position: absolute; top: 9px; left: 9px; width: 19px; height: 19px; margin: 0; accent-color: var(--accent); cursor: pointer; z-index: 1; }
   .card .body { padding: 10px 11px 11px; }
   .card .top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .card .fname { font-weight: 600; font-size: 12.5px; margin-top: 7px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .card .why { color: var(--muted); font-size: 11.5px; margin-top: 4px; line-height: 1.35; min-height: 30px; }
-  .card .rank { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-  .card .acts { display: flex; gap: 6px; margin-top: 8px; }
-  .card .acts button {
-    flex: 1; padding: 5px 0; border-radius: 6px; border: 1px solid var(--line); background: var(--panel2); cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted);
-  }
-  .card .acts button.keep.on { background: rgba(34,197,94,.18); border-color: var(--pick); color: var(--pick); }
-  .card .acts button.reject.on { background: rgba(239,68,68,.18); border-color: var(--bad); color: var(--bad); }
-  .badge { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .6px; padding: 3px 7px; border-radius: 6px; }
-  .badge.b0 { background: rgba(34,197,94,.15); color: var(--pick); }
-  .badge.b1 { background: rgba(245,158,11,.15); color: var(--dup); }
-  .badge.b2 { background: rgba(239,68,68,.15); color: var(--bad); }
-  .badge.bo { background: rgba(107,114,128,.25); color: #d1d5db; }
-  .card.t0 { box-shadow: inset 0 3px 0 var(--pick); }
-  .card.t1 { box-shadow: inset 0 3px 0 var(--dup); }
-  .card.t2 { box-shadow: inset 0 3px 0 var(--bad); }
-  .empty { color: var(--muted); padding: 40px; text-align: center; grid-column: 1 / -1; }
+  .card .rank { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .card .acts { display: flex; gap: 6px; margin-top: 9px; }
+  .card .acts button { flex: 1; padding: 6px 0; border-radius: 8px; border: 1px solid var(--line2); background: var(--panel2); cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .card .acts button:hover { color: var(--text); }
+  .card .acts button.keep.on { background: rgba(52,211,153,.16); border-color: var(--pick); color: var(--pick); }
+  .card .acts button.reject.on { background: rgba(248,113,113,.16); border-color: var(--bad); color: var(--bad); }
+  .badge { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .7px; padding: 3px 8px; border-radius: 999px; }
+  .badge.b0 { background: rgba(52,211,153,.14); color: var(--pick); }
+  .badge.b1 { background: rgba(251,191,36,.14); color: var(--dup); }
+  .badge.b2 { background: rgba(248,113,113,.14); color: var(--bad); }
+  .badge.bo { background: rgba(255,255,255,.1); color: #e5e7eb; }
+  .card.t0 { box-shadow: inset 0 -2px 0 var(--pick); } .card.t1 { box-shadow: inset 0 -2px 0 var(--dup); } .card.t2 { box-shadow: inset 0 -2px 0 var(--bad); }
+  .empty { color: var(--muted); padding: 48px; text-align: center; grid-column: 1 / -1; }
 
-  .modal { position: fixed; inset: 0; background: rgba(4, 6, 10, .78); display: none; align-items: center; justify-content: center; padding: 24px; z-index: 10; }
+  /* Dialogs */
+  .modal { position: fixed; inset: 0; background: rgba(3, 4, 7, .8); backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center; padding: 24px; z-index: 10; }
   .modal.show { display: flex; }
-  .modal .sheet {
-    background: var(--panel); border: 1px solid var(--line); border-radius: 14px; max-width: 1100px; width: 100%; max-height: 92vh;
-    display: grid; grid-template-columns: 1fr 300px; overflow: hidden;
-  }
-  .modal img { width: 100%; height: 100%; max-height: 92vh; object-fit: contain; background: #000; }
-  .modal .info { padding: 18px; overflow-y: auto; display: flex; flex-direction: column; }
+  .modal .sheet { background: var(--panel-solid); border: 1px solid var(--line2); border-radius: 18px; max-width: 1140px; width: 100%; max-height: 92vh; display: grid; grid-template-columns: 1fr 310px; overflow: hidden; box-shadow: var(--shadow); }
+  .modal .sheet img { width: 100%; height: 100%; max-height: 92vh; object-fit: contain; background: #000; }
+  .modal .info { padding: 20px; overflow-y: auto; display: flex; flex-direction: column; }
   .modal h3 { margin: 0 0 12px; font-size: 16px; word-break: break-all; }
+  .modal h4 { margin: 0 0 6px; font-size: 11px; text-transform: uppercase; letter-spacing: .9px; color: var(--muted); }
   .modal dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0 0 14px; font-size: 13px; }
   .modal dt { color: var(--muted); }
   .modal dd { margin: 0; font-variant-numeric: tabular-nums; }
   .modal ul { padding-left: 18px; margin: 0 0 14px; line-height: 1.5; }
-  .modal .decide { display: flex; gap: 8px; margin-bottom: 8px; }
-  .modal .decide .btn { width: auto; flex: 1; }
-  .modal .nav { display: flex; gap: 8px; margin-bottom: 14px; }
-  .modal .nav .btn { width: auto; flex: 1; }
+  .modal .decide, .modal .nav { display: flex; gap: 8px; margin-bottom: 10px; }
+  .modal .decide .btn, .modal .nav .btn { flex: 1; }
   .modal .close { margin-top: auto; }
   .modal .keyhelp { color: var(--muted); font-size: 11.5px; margin: 0 0 12px; line-height: 1.6; }
-  .help-sheet { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; max-width: 760px; width: 100%; max-height: 92vh; overflow-y: auto; padding: 26px 30px; }
-  .help-sheet h2 { margin: 0 0 8px; font-size: 22px; }
-  .help-sheet h3 { margin: 22px 0 8px; font-size: 15px; color: var(--accent2); }
-  .help-sheet p, .help-sheet li { font-size: 14px; line-height: 1.6; }
-  .help-sheet ol, .help-sheet ul { padding-left: 20px; margin: 6px 0; }
-  .help-sheet .note { color: var(--muted); font-size: 13px; }
-  .help-sheet table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin-top: 6px; }
-  .help-sheet td { padding: 7px 10px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; line-height: 1.5; }
-  .help-sheet td:first-child { white-space: nowrap; color: var(--text); width: 1%; }
-  .help-sheet .close { margin-top: 22px; width: auto; padding: 10px 18px; }
+  .dialog { background: var(--panel-solid); border: 1px solid var(--line2); border-radius: 18px; max-width: 640px; width: 100%; max-height: 92vh; overflow-y: auto; padding: 26px 28px; box-shadow: var(--shadow); }
+  .dialog.wide { max-width: 760px; }
+  .dialog h2 { margin: 0 0 6px; font-size: 21px; letter-spacing: -.2px; }
+  .dialog .lead { color: var(--muted); margin: 0 0 18px; line-height: 1.55; }
+  .dialog .foot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 22px; flex-wrap: wrap; }
 
+  /* Guide */
+  .guide-steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+  .guide-steps li { display: grid; grid-template-columns: 34px 1fr; gap: 12px; align-items: start; background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; line-height: 1.5; }
+  .guide-steps li > span { width: 30px; height: 30px; border-radius: 9px; background: var(--accent-grad); color: #fff; display: grid; place-items: center; font-weight: 800; }
+  .guide-steps b { display: block; }
+  .guide-steps small b { display: inline; }
+  .guide-steps small { color: var(--muted); font-size: 12.5px; }
+  details.more { margin-top: 14px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
+  details.more summary { cursor: pointer; font-weight: 600; color: var(--accent2); }
+  details.more table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  details.more td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; line-height: 1.5; }
+  details.more td:first-child { white-space: nowrap; width: 1%; }
+
+  /* Learning panel */
+  .lstats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .lstat { background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .lstat b { display: block; font-size: 20px; font-weight: 800; }
+  .lstat span { color: var(--muted); font-size: 12px; }
+  .learn-status { margin: 14px 0; padding: 12px 14px; border-radius: 12px; background: rgba(124,108,255,.1); border: 1px solid rgba(124,108,255,.3); line-height: 1.5; font-size: 13px; }
+  .runs { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .runs th { text-align: left; color: var(--muted); font-weight: 600; padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line2); }
+  .runs td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  .switch { display: flex; align-items: center; gap: 10px; font-weight: 600; cursor: pointer; }
+  .switch input { width: 16px; height: 16px; accent-color: var(--accent); }
+
+  /* RAW copy dialog */
+  .raw-opt { display: flex; gap: 10px; align-items: flex-start; padding: 11px 13px; border: 1px solid var(--line2); border-radius: 12px; margin-bottom: 8px; cursor: pointer; }
+  .raw-opt input { margin-top: 3px; accent-color: var(--accent); }
+  .raw-opt small { display: block; color: var(--muted); }
+  .raw-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 11px 13px; background: var(--panel2); border-radius: 12px; }
+  .raw-row .lbl { color: var(--muted); font-size: 12px; width: 92px; flex: 0 0 92px; }
+  .raw-row .val { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  @media (max-width: 1100px) { .steps { display: none; } }
   @media (max-width: 900px) {
     aside { width: 240px; flex-basis: 240px; }
     .stats { grid-template-columns: repeat(2, 1fr); }
     .modal .sheet { grid-template-columns: 1fr; }
+    .pill { display: none; }
   }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <circle cx="12" cy="12" r="10" stroke="#60a5fa" stroke-width="2"/>
-      <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1" stroke="#3b82f6" stroke-width="1.2" opacity=".6"/>
-      <circle cx="12" cy="12" r="3" fill="#60a5fa"/>
-    </svg>
-    KUMARSPHOTO <span class="brand-sub">Culling Studio</span> <small>photo culling in your browser</small>
+    <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" aria-hidden="true"><path d="M3 8a2 2 0 0 1 2-2h2l2-2h6l2 2h2a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="3.5"/></svg></div>
+    <span>KUMARSPHOTO <span class="brand-sub">Culling Studio</span></span>
   </div>
   <div class="spacer"></div>
-  <button class="btn" id="helpOpen" type="button" style="width:auto;padding:7px 14px">How to use</button>
-  <div class="pill"><i></i> Local processing · photos stay on this computer</div>
+  <ol class="steps" id="steps" aria-label="Progress">
+    <li data-step="1">Add photos</li>
+    <li data-step="2">Reading</li>
+    <li data-step="3">Review &amp; decide</li>
+    <li data-step="4">Export</li>
+  </ol>
+  <div class="spacer"></div>
+  <button class="btn ghost" id="learnOpen" type="button">Learning &amp; history</button>
+  <button class="btn ghost" id="helpOpen" type="button">How to use</button>
+  <div class="pill"><i></i> Photos stay on this computer</div>
 </header>
 
 <div class="layout">
   <aside>
-    <div class="section">
+    <div class="card-s">
       <h3>Photos</h3>
-      <button class="btn primary" id="pickFiles">Add photos</button>
+      <button class="btn primary block" id="pickFiles">Add photos</button>
       <div class="btn-row"><button class="btn" id="pickFolder">Choose folder</button></div>
       <input id="files" type="file" accept=".jpg,.jpeg,image/jpeg,.dng,.cr2,.nef,.nrw,.arw,.srf,.sr2,.pef,.srw,.erf,.3fr,.iiq" multiple hidden>
       <input id="folder" type="file" webkitdirectory hidden>
-      <p class="chosen" id="picked">No photos yet.</p>
+      <p class="chosen" id="picked">Culling starts as soon as you add photos.</p>
     </div>
 
-    <div class="section">
+    <div class="card-s">
       <h3>Selection</h3>
       <div class="field">
         <label for="target">Picks to mark <span>top N</span></label>
         <input id="target" type="number" min="1" value="200">
-        <small>Example: 1,000 photos and you want 200? Enter 200. The best 200 start in the shortlist. You can keep or reject any photo afterwards.</small>
+        <small>Example: 1,000 photos and you want 200? Enter 200.</small>
       </div>
       <div class="field">
         <label for="dup">Duplicate grouping</label>
@@ -245,21 +299,30 @@
       <div class="field">
         <label for="eye">Closed-eye sensitivity <span id="eyeVal">0.18</span></label>
         <input id="eye" type="range" min="0.10" max="0.30" step="0.01" value="0.18">
-        <small>Higher values flag more photos for closed eyes.</small>
+        <small>Higher flags more photos for closed eyes.</small>
       </div>
     </div>
 
-    <div class="section">
+    <div class="card-s">
       <h3>Checks</h3>
       <label class="check"><input type="checkbox" id="ckSharp" checked><span><b>Focus and sharpness</b><em>Flags blurry frames</em></span></label>
       <label class="check"><input type="checkbox" id="ckExpo" checked><span><b>Exposure</b><em>Flags blown or crushed areas</em></span></label>
       <label class="check"><input type="checkbox" id="ckEyes" checked><span><b>Eyes open</b><em>Flags frames with closed eyes</em></span></label>
       <label class="check"><input type="checkbox" id="ckDups" checked><span><b>Duplicates</b><em>Groups similar frames</em></span></label>
+      <small class="side-note">Changing any setting re-ranks instantly.</small>
     </div>
 
-    <div class="section">
-      <button class="btn primary" id="start" disabled>Start culling</button>
-      <small class="side-note">Each photo is read once. After that, changing a setting re-ranks instantly, and adding the same photos again is instant.</small>
+    <div class="card-s">
+      <h3>Session</h3>
+      <small class="side-note" id="sessionNote" style="margin-top:0">Your work is saved automatically. A refresh does not lose it.</small>
+      <div class="btn-row">
+        <button class="btn" id="sessionSave" disabled title="Save a copy of this session as a file">Save session</button>
+        <button class="btn" id="sessionOpen" title="Open a saved session file">Open session</button>
+      </div>
+      <input id="sessionFile" type="file" accept=".json,application/json" hidden>
+      <div class="btn-row">
+        <button class="btn" id="start" disabled title="Read the same photos again with the current settings">Run again</button>
+      </div>
       <button class="btn link" id="clearCache" type="button">Forget saved previews</button>
     </div>
   </aside>
@@ -272,16 +335,20 @@
     </div>
 
     <section class="dropzone" id="dropzone">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-        <path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/><path d="M12 4v12M7 9l5-5 5 5"/>
-      </svg>
-      <h2>Drop your photos here</h2>
-      <p>KUMARSPHOTO Culling Studio ranks a whole shoot: the best frames go to the shortlist, duplicates are grouped, and weak frames are flagged. You make the final call on every photo. Nothing is uploaded.</p>
+      <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/><path d="M12 4v12M7 9l5-5 5 5"/></svg></div>
+      <h2>Drop a shoot here to start culling</h2>
+      <p>Add your photos and culling starts at once. The best frames go to the shortlist, duplicates are grouped and weak frames are flagged. Nothing is uploaded.</p>
       <div class="btn-row">
         <button class="btn primary" id="dropPick">Choose photos</button>
         <button class="btn" id="dropFolder">Choose folder</button>
       </div>
-      <div class="hint">JPEG (.jpg, .jpeg) recommended, fastest · RAW (.dng, .cr2, .nef, .arw and similar) works but takes longer · Chrome, Edge or Safari · Mac or Windows</div>
+      <div class="flow">
+        <div><b>1 · Add</b>Drop JPEGs or a folder.</div>
+        <div><b>2 · Auto-rank</b>Sharpness, exposure, eyes, duplicates.</div>
+        <div><b>3 · Decide</b>Keep or reject, one or many at once.</div>
+        <div><b>4 · Export</b>Shortlist folder, ZIP or matching RAWs.</div>
+      </div>
+      <div class="hint">JPEG is fastest · RAW (.dng, .cr2, .nef, .arw…) works but is slower · Chrome, Edge or Safari</div>
     </section>
 
     <section class="workspace" id="workspace">
@@ -301,27 +368,28 @@
           <button class="tab" data-filter="rej">Rejected <span class="n" id="nRej">0</span></button>
         </div>
         <select id="sortSel" aria-label="Sort">
-          <option value="rank">Sort: best first</option>
-          <option value="name">Sort: file name</option>
+          <option value="rank">Best first</option>
+          <option value="name">File name</option>
         </select>
         <span id="summary"></span>
-        <span class="keys"><kbd>K</kbd> keep · <kbd>X</kbd> reject · <kbd>Space</kbd> select · <kbd>←</kbd><kbd>→</kbd> move</span>
         <div class="spacer"></div>
-        <button class="btn primary" id="saveFolder" disabled>Save shortlist to folder</button>
-        <button class="btn primary" id="copyRaw" disabled>Copy matching RAW files</button>
-        <button class="btn" id="dlPicks" disabled>Export shortlist (ZIP)</button>
-        <button class="btn" id="dlNames" disabled>Export names list</button>
-        <button class="btn" id="dlCsv" disabled>Export report (CSV)</button>
+        <div class="exports">
+          <button class="btn primary" id="saveFolder" disabled>Save shortlist to folder</button>
+          <button class="btn primary" id="copyRaw" disabled>Copy matching RAWs</button>
+          <button class="btn" id="dlPicks" disabled>ZIP</button>
+          <button class="btn" id="dlNames" disabled>Names list</button>
+          <button class="btn" id="dlCsv" disabled>Report (CSV)</button>
+        </div>
       </div>
 
       <div class="selbar">
         <span id="selCount">None selected</span>
         <button class="btn" id="selAll" disabled>Select all in view</button>
-        <button class="btn keep" id="selKeep" disabled>Keep selected</button>
-        <button class="btn reject" id="selReject" disabled>Reject selected</button>
-        <button class="btn" id="selAuto" disabled>Set selected to automatic</button>
-        <button class="btn" id="selClear" disabled>Clear selection</button>
-        <span class="keys">Tick the box on a photo, or press <kbd>Space</kbd>. Shift-click ticks a range.</span>
+        <button class="btn keep" id="selKeep" disabled>Keep</button>
+        <button class="btn reject" id="selReject" disabled>Reject</button>
+        <button class="btn" id="selAuto" disabled>Automatic</button>
+        <button class="btn ghost" id="selClear" disabled>Clear</button>
+        <span class="keys"><kbd>K</kbd> keep · <kbd>X</kbd> reject · <kbd>Space</kbd> tick · Shift-click range · <kbd>←</kbd><kbd>→</kbd> move</span>
       </div>
 
       <div class="grid-wrap"><div class="grid" id="results"></div></div>
@@ -329,13 +397,14 @@
   </main>
 </div>
 
+<!-- Photo preview -->
 <div class="modal" id="modal" role="dialog" aria-modal="true">
   <div class="sheet">
     <img id="modalImg" alt="">
     <div class="info">
       <h3 id="modalName"></h3>
       <dl id="modalMeta"></dl>
-      <h4 style="margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted)">Why</h4>
+      <h4>Why</h4>
       <ul id="modalWhy"></ul>
       <div class="decide">
         <button class="btn keep" id="modalKeep">Keep <kbd>K</kbd></button>
@@ -345,86 +414,82 @@
         <button class="btn" id="modalPrev">← Previous</button>
         <button class="btn" id="modalNext">Next →</button>
       </div>
-      <p class="keyhelp">Keep or reject toggles back to automatic if you press the same key again. Esc closes this view.</p>
+      <p class="keyhelp">Press the same key again to go back to automatic. Esc closes.</p>
       <button class="btn close" id="modalClose">Close</button>
     </div>
   </div>
 </div>
 
+<!-- Short guide -->
 <div class="modal" id="help" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
-  <div class="help-sheet">
-    <h2 id="helpTitle">How to use KUMARSPHOTO Culling Studio</h2>
-    <p class="note">This tool ranks a whole shoot so the best photos come first. You make the final choice on every photo. Nothing is uploaded: your photos never leave this computer.</p>
-
-    <h3>1. Pick your photos</h3>
-    <ol>
-      <li>Click <b>Choose photos</b> to select files, or <b>Choose folder</b> to select a whole folder. You can also drag files onto the page.</li>
-      <li>JPEG (.jpg, .jpeg) is the fastest. RAW files (.dng, .cr2, .nef, .arw and similar) also work, but take longer.</li>
-      <li>The panel at the top shows how many photos were selected. Files that are not photos are listed in red as skipped.</li>
-      <li><b>Nothing is uploaded.</b> Each photo is read once on this computer, several at a time. A small preview and the measurements are saved in this browser, so adding the same photos again later is instant.</li>
+  <div class="dialog">
+    <h2 id="helpTitle">How to use</h2>
+    <p class="lead">Four steps. Your photos never leave this computer.</p>
+    <ol class="guide-steps">
+      <li><span>1</span><div><b>Add your photos</b><small>Drop JPEGs or a folder on the page. Culling starts by itself. JPEG is fastest; RAW works but is slower.</small></div></li>
+      <li><span>2</span><div><b>Set how many you want</b><small>Shot 1,000 and want 200? Type 200 in <i>Picks to mark</i>. The best 200 go to the shortlist.</small></div></li>
+      <li><span>3</span><div><b>Keep or reject</b><small>Click <b>Keep</b> or <b>Reject</b> on a photo, or press <kbd>K</kbd> / <kbd>X</kbd>. Tick several photos to decide them at once. The tool learns from your choices.</small></div></li>
+      <li><span>4</span><div><b>Export</b><small><b>Save shortlist to folder</b> or <b>ZIP</b> for the JPEGs. <b>Copy matching RAWs</b> copies the RAW files with the same names into a new folder.</small></div></li>
     </ol>
+    <details class="more">
+      <summary>More help</summary>
+      <table>
+        <tr><td>Refresh or closed tab</td><td>Your session is saved automatically and comes back. To save or ZIP the JPEGs after a refresh, add the same photos again: it takes seconds.</td></tr>
+        <tr><td>Learning</td><td>Every keep and reject is logged. After 20 decisions the tool starts ranking photos like the ones you keep higher. See <b>Learning &amp; history</b>.</td></tr>
+        <tr><td>Folder and RAW copy</td><td>Chrome or Edge only. In Safari, use ZIP and Names list.</td></tr>
+        <tr><td>RAW not found</td><td>The RAW must have the same name as the JPEG: <code>DSC01234.jpg</code> and <code>DSC01234.ARW</code>.</td></tr>
+        <tr><td>Keys</td><td><kbd>K</kbd> keep · <kbd>X</kbd> reject · <kbd>Space</kbd> tick · <kbd>←</kbd><kbd>→</kbd> move · <kbd>Enter</kbd> open · <kbd>Esc</kbd> close</td></tr>
+      </table>
+    </details>
+    <div class="foot"><button class="btn primary" id="helpClose" type="button">Got it</button></div>
+  </div>
+</div>
 
-    <h3>2. Set the selection</h3>
-    <table>
-      <tr><td>Picks to mark</td><td>How many of the best photos go to the shortlist. Example: you shot 1,000 photos and want 200 of them. Type <b>200</b> in this box. The tool then marks the 200 best as picks, and the rest stay in the grid for you to review.</td></tr>
-      <tr><td>Duplicate grouping</td><td>Strict: only near-identical frames. Balanced: most shoots. Loose: similar poses and scenes.</td></tr>
-      <tr><td>Closed-eye sensitivity</td><td>Higher values flag more photos for closed eyes.</td></tr>
-      <tr><td>Checks</td><td>Leave all four on for a first run. Turn one off if it does not suit this shoot, for example Exposure for dark or high-key work.</td></tr>
+<!-- Learning & history -->
+<div class="modal" id="learnModal" role="dialog" aria-modal="true" aria-labelledby="learnTitle">
+  <div class="dialog wide">
+    <h2 id="learnTitle">Learning &amp; history</h2>
+    <p class="lead">Every keep and reject you make is logged with the photo's measurements. Once there are enough, the tool ranks photos like the ones you keep higher, and photos like the ones you reject lower. Everything stays in this browser.</p>
+    <div class="lstats" id="learnStats"></div>
+    <div class="learn-status" id="learnStatus"></div>
+    <label class="switch"><input type="checkbox" id="learnToggle" checked> Use learning when ranking</label>
+    <h4 style="margin:18px 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.9px;color:var(--muted)">Recent cullings</h4>
+    <table class="runs">
+      <thead><tr><th>When</th><th>Photos</th><th>Shortlisted</th><th>Your changes</th><th>Time</th><th>Learning</th></tr></thead>
+      <tbody id="learnRuns"></tbody>
     </table>
+    <input id="learnImportFile" type="file" accept=".json,application/json" hidden>
+    <div class="foot">
+      <button class="btn ghost" id="learnReset" type="button">Reset learning</button>
+      <button class="btn" id="learnImport" type="button">Import</button>
+      <button class="btn" id="learnExport" type="button">Export</button>
+      <button class="btn primary" id="learnClose" type="button">Close</button>
+    </div>
+  </div>
+</div>
 
-    <h3>3. Start culling</h3>
-    <ol>
-      <li>Click <b>Start culling</b>. The first run downloads the eye-detection model, so it needs an internet connection.</li>
-      <li>Wait for the progress bar to finish. It shows how many photos are done and about how long is left. Large shoots and RAW files take longer.</li>
-      <li>After that, change any setting (picks, duplicates, eye sensitivity, checks) and the results re-rank instantly. The photos are not read again.</li>
-    </ol>
-
-    <h3>4. Review the results</h3>
-    <ul>
-      <li><b>Shortlisted</b>: the picks. <b>Duplicates</b>: similar frames that were not picked. <b>Flagged</b>: blurry, badly exposed, or with closed eyes.</li>
-      <li>Use the tabs (All, Shortlist, Duplicates, Flagged, Rejected) to filter the grid.</li>
-      <li>Click any photo to see why it was ranked where it is.</li>
-    </ul>
-
-    <h3>5. Make your decisions</h3>
-    <ul>
-      <li><b>Keep</b> a photo that was not shortlisted, or <b>Reject</b> one that was. Press the same button again to go back to automatic.</li>
-      <li><b>Many photos at once:</b> tick the box on each photo (or press <kbd>Space</kbd>; Shift-click ticks a range), then use <b>Keep selected</b>, <b>Reject selected</b> or <b>Set selected to automatic</b>. <b>Select all in view</b> ticks every photo in the current tab.</li>
-      <li>Your decisions are remembered in this browser for the same files. They are lost if a file's name, size or date changes.</li>
-    </ul>
-    <table>
-      <tr><td><kbd>K</kbd></td><td>Keep the selected photo</td></tr>
-      <tr><td><kbd>X</kbd></td><td>Reject the selected photo</td></tr>
-      <tr><td><kbd>Space</kbd></td><td>Tick or untick the selected photo for a bulk action</td></tr>
-      <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Move between photos</td></tr>
-      <tr><td><kbd>Enter</kbd></td><td>Open the selected photo</td></tr>
-      <tr><td><kbd>Esc</kbd></td><td>Close the photo preview or this guide</td></tr>
-    </table>
-
-    <h3>6. Save your shortlist</h3>
-    <ul>
-      <li><b>Save shortlist to folder</b> (Chrome or Edge only): choose a folder, and the shortlisted photos are copied in as <code>SHORTLISTED_001_name.jpg</code>, <code>SHORTLISTED_002_name.jpg</code> and so on, best first.</li>
-      <li><b>Export shortlist (ZIP)</b>: the same files in one ZIP download. Use this in Safari or Firefox.</li>
-      <li><b>Copy matching RAW files</b> (Chrome or Edge only): cull the JPEGs, then click this and choose the folder that holds the RAW files of the same shoot. The RAW files with the same names as the shortlist (for example <code>DSC01234.jpg</code> and <code>DSC01234.ARW</code>) are copied into a new <code>SHORTLISTED_RAW</code> folder inside it, numbered in shortlist order. The RAW files are copied, never moved.</li>
-      <li><b>Export names list</b>: a text file with the shortlisted file names, one per line, to find the same photos in Lightroom or Finder.</li>
-      <li><b>Export report (CSV)</b>: a spreadsheet of every photo with its result, decision and reasons.</li>
-    </ul>
-    <p class="note">Your original files are never changed, moved or deleted. Saved files are copies.</p>
-
-    <h3>Before you deliver</h3>
-    <p>This is a first version. Try it on a past shoot where you already know your final selects. Check the Flagged tab for good photos that were wrongly marked, because that is the costliest mistake.</p>
-
-    <h3>Troubleshooting</h3>
-    <table>
-      <tr><td>Nothing happens after Start</td><td>Check the internet connection, because the eye model downloads on the first run. Refresh the page and try again.</td></tr>
-      <tr><td>Closed-eye warning</td><td>The face-detection library did not load. Refresh the page. The other checks still run.</td></tr>
-      <tr><td>A file is skipped</td><td>It is not a JPEG or a supported RAW format, or a RAW file has no readable preview. Export it as JPEG and add it again.</td></tr>
-      <tr><td>Save to folder is greyed out</td><td>Folder saving works in Chrome and Edge only. Use Export shortlist (ZIP) instead.</td></tr>
-      <tr><td>Some RAW files are not found</td><td>The RAW file must have the same name as the JPEG, apart from the extension. Renamed or edited exports (for example <code>DSC01234-Edit.jpg</code>) do not match.</td></tr>
-      <tr><td>Saved previews</td><td>Small previews are kept in this browser only. Use <b>Forget saved previews</b> in the left panel to remove them.</td></tr>
-    </table>
-
-    <button class="btn primary close" id="helpClose" type="button">Got it</button>
+<!-- RAW copy -->
+<div class="modal" id="rawModal" role="dialog" aria-modal="true" aria-labelledby="rawTitle">
+  <div class="dialog">
+    <h2 id="rawTitle">Copy matching RAW files</h2>
+    <p class="lead" id="rawIntro"></p>
+    <label class="raw-opt"><input type="radio" name="rawDest" value="inside" checked><span><b>Inside the RAW folder</b><small>A new SHORTLISTED_RAW folder next to the RAW files.</small></span></label>
+    <label class="raw-opt"><input type="radio" name="rawDest" value="other"><span><b>In another folder</b><small>Any folder or drive you choose, for example an editing drive.</small></span></label>
+    <div class="raw-row">
+      <span class="lbl">RAW folder</span><span class="val" id="rawSrcName">Not chosen</span>
+      <button class="btn" id="rawSrcAllow" type="button" hidden>Allow</button>
+      <button class="btn" id="rawSrcPick" type="button">Choose</button>
+    </div>
+    <div class="raw-row" id="rawDstRow" hidden>
+      <span class="lbl">Copy to</span><span class="val" id="rawDstName">Not chosen</span>
+      <button class="btn" id="rawDstAllow" type="button" hidden>Allow</button>
+      <button class="btn" id="rawDstPick" type="button">Choose</button>
+    </div>
+    <p class="side-note">Both folders are remembered. Next time it is one click (the browser may ask you to allow access again).</p>
+    <div class="foot">
+      <button class="btn" id="rawClose" type="button">Cancel</button>
+      <button class="btn primary" id="rawGo" type="button" disabled>Copy RAW files</button>
+    </div>
   </div>
 </div>
 

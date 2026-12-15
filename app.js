@@ -4,7 +4,11 @@
 // Speed: each photo is read once, by several background workers at the same time (worker.js). The
 // measurements and a small thumbnail are saved in this browser (IndexedDB), so adding the same photos
 // again is instant, and changing a setting re-ranks from the saved measurements without reading again.
-// Photos are read on this computer and never uploaded.
+//
+// Learning: every manual keep or reject is logged with the photo's measurements. Once there are enough
+// of both, a small model trained on those decisions is blended into the score, so photos like the ones
+// the photographer kept rank higher next time, and photos like the rejected ones rank lower.
+// Every culling run is logged too. Everything stays in this browser; photos are never uploaded.
 import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 
 const { RAW_EXT, ANY_RAW_EXT, rawPreviews, stemOf, matchRaw } = self.KumarsRaw; // from raw.js
@@ -14,9 +18,17 @@ const RIGHT_EYE = [386, 374, 263, 362];
 const TIER_NAMES = ["Pick", "Duplicate", "Flagged"];
 const DECISION_KEY = "kumars-culling-decisions-v1";
 const GUIDE_KEY = "kumars-culling-guide-seen-v1";
-const CACHE_DB = "kumars-culling-cache";
-const CACHE_STORE = "photos";
-const CACHE_VERSION = "v1"; // change when the measurements change, so old saved results are not reused
+const LEARN_ON_KEY = "kumars-culling-learning-on";
+const RAW_DEST_KEY = "kumars-culling-raw-dest";
+const DB_NAME = "kumars-culling-cache";
+const DB_VERSION = 2;
+const STORE_PHOTOS = "photos";      // saved measurements and thumbnails, keyed by file
+const STORE_LEARN = "learning";     // one entry per manual decision
+const STORE_RUNS = "runs";          // one entry per culling run
+const STORE_SETTINGS = "settings";  // remembered RAW folders
+const CACHE_VERSION = "v1";         // change when the measurements change, so old saved results are not reused
+const FEATURE_VERSION = 1;          // change when the learning features change, so old entries are not mixed in
+const LEARN_MIN = 20;               // decisions needed (with at least 5 keeps and 5 rejects) before learning counts
 const WORKER_COUNT = Math.max(2, Math.min(8, (navigator.hardwareConcurrency || 4) - 2));
 
 const $ = (id) => document.getElementById(id);
@@ -24,7 +36,7 @@ const els = {
   files: $("files"), folder: $("folder"), picked: $("picked"),
   pickFiles: $("pickFiles"), pickFolder: $("pickFolder"),
   dropPick: $("dropPick"), dropFolder: $("dropFolder"), dropzone: $("dropzone"),
-  workspace: $("workspace"), clearCache: $("clearCache"),
+  workspace: $("workspace"), clearCache: $("clearCache"), steps: $("steps"),
   target: $("target"), dup: $("dup"), eye: $("eye"), eyeVal: $("eyeVal"),
   ckSharp: $("ckSharp"), ckExpo: $("ckExpo"), ckEyes: $("ckEyes"), ckDups: $("ckDups"),
   start: $("start"), saveFolder: $("saveFolder"), dlPicks: $("dlPicks"), dlCsv: $("dlCsv"),
@@ -40,6 +52,14 @@ const els = {
   modalMeta: $("modalMeta"), modalWhy: $("modalWhy"), modalClose: $("modalClose"),
   modalKeep: $("modalKeep"), modalReject: $("modalReject"),
   modalPrev: $("modalPrev"), modalNext: $("modalNext"),
+  learnOpen: $("learnOpen"), learnModal: $("learnModal"), learnStats: $("learnStats"),
+  learnStatus: $("learnStatus"), learnRuns: $("learnRuns"), learnToggle: $("learnToggle"),
+  learnExport: $("learnExport"), learnImport: $("learnImport"), learnImportFile: $("learnImportFile"),
+  learnReset: $("learnReset"), learnClose: $("learnClose"),
+  rawModal: $("rawModal"), rawIntro: $("rawIntro"), rawSrcName: $("rawSrcName"), rawSrcPick: $("rawSrcPick"),
+  rawSrcAllow: $("rawSrcAllow"), rawDstRow: $("rawDstRow"), rawDstName: $("rawDstName"),
+  rawDstPick: $("rawDstPick"), rawDstAllow: $("rawDstAllow"), rawGo: $("rawGo"), rawClose: $("rawClose"),
+  sessionSave: $("sessionSave"), sessionOpen: $("sessionOpen"), sessionFile: $("sessionFile"), sessionNote: $("sessionNote"),
 };
 
 let landmarker = null;
@@ -55,8 +75,62 @@ let currentFilter = "all";
 let objectUrls = [];
 let skippedNames = [];    // files the last run could not read
 let running = false;
+let currentRunId = null;  // id of the last culling run in the history, so decisions can be linked to it
+let learn = { entries: 0, n: 0, keeps: 0, rejects: 0, enabled: true, active: false, weight: 0, accuracy: null, model: null };
 const selectedKeys = new Set(); // photos ticked for a bulk action
 let lastClickedIdx = -1;
+
+// ---------- Browser storage (IndexedDB) ----------
+const dbReady = new Promise((resolve) => {
+  try {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_PHOTOS)) db.createObjectStore(STORE_PHOTOS);
+      if (!db.objectStoreNames.contains(STORE_LEARN)) db.createObjectStore(STORE_LEARN, { keyPath: "id", autoIncrement: true });
+      if (!db.objectStoreNames.contains(STORE_RUNS)) db.createObjectStore(STORE_RUNS, { keyPath: "id", autoIncrement: true });
+      if (!db.objectStoreNames.contains(STORE_SETTINGS)) db.createObjectStore(STORE_SETTINGS);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+    req.onblocked = () => resolve(null);
+  } catch (e) {
+    resolve(null); // private mode or storage blocked: everything still works, just without saving
+  }
+});
+
+// Run fn(store) in one transaction. Resolves with the result of the request fn returns (if any), or
+// undefined if storage is unavailable or the transaction fails.
+function dbDo(storeName, mode, fn) {
+  return dbReady.then((db) => {
+    if (!db) return undefined;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(storeName, mode);
+        const req = fn(tx.objectStore(storeName));
+        let result;
+        if (req) req.onsuccess = () => { result = req.result; };
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => resolve(undefined);
+        tx.onabort = () => resolve(undefined);
+      } catch (e) {
+        resolve(undefined);
+      }
+    });
+  });
+}
+const cacheKey = (f) => `${CACHE_VERSION}|${fileKey(f)}`;
+async function cacheGetMany(keys) {
+  const out = new Array(keys.length).fill(null);
+  await dbDo(STORE_PHOTOS, "readonly", (s) => {
+    keys.forEach((k, i) => { const r = s.get(k); r.onsuccess = () => { out[i] = r.result || null; }; });
+  });
+  return out;
+}
+const cachePut = (key, value) => dbDo(STORE_PHOTOS, "readwrite", (s) => s.put(value, key));
+const settingGet = (key) => dbDo(STORE_SETTINGS, "readonly", (s) => s.get(key));
+const settingPut = (key, value) => dbDo(STORE_SETTINGS, "readwrite", (s) => s.put(value, key));
+const getAll = (store) => dbDo(store, "readonly", (s) => s.getAll()).then((r) => r || []);
 
 // ---------- Decisions and shortlist ----------
 // A photo is shortlisted if the photographer kept it, or if it is an automatic pick and not rejected.
@@ -72,99 +146,122 @@ function loadDecisions() {
 function saveDecisions(map) {
   try { localStorage.setItem(DECISION_KEY, JSON.stringify(map)); } catch (e) { /* storage full or blocked */ }
 }
+// Log manual decisions for learning: what was decided, what the tool had suggested, and the measurements.
+function logDecisions(rows) {
+  const t = Date.now();
+  dbDo(STORE_LEARN, "readwrite", (s) => {
+    for (const r of rows) {
+      s.add({
+        t, run: currentRunId, key: r.key, file: r.file, decision: r.decision || null,
+        autoPick: r.pick, tier: r.tier, fv: FEATURE_VERSION, features: r.features,
+      });
+    }
+  });
+}
 function setDecision(r, value) {
   r.decision = r.decision === value ? null : value; // pressing the same key again clears it
   const map = loadDecisions();
   if (r.decision) map[r.key] = r.decision; else delete map[r.key];
   saveDecisions(map);
+  logDecisions([r]);
   refresh();
   if (previewRow === r) renderPreview();
 }
 // Set one decision ("keep", "reject", or null for automatic) on many photos at once.
 function setDecisionMany(rows, value) {
+  if (!rows.length) return;
   const map = loadDecisions();
   for (const r of rows) {
     r.decision = value;
     if (value) map[r.key] = value; else delete map[r.key];
   }
   saveDecisions(map);
+  logDecisions(rows);
   refresh();
 }
 
-// ---------- Saved results (IndexedDB) ----------
-const cacheReady = new Promise((resolve) => {
-  try {
-    const req = indexedDB.open(CACHE_DB, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(CACHE_STORE);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => resolve(null);
-    req.onblocked = () => resolve(null);
-  } catch (e) {
-    resolve(null); // private mode or storage blocked: everything still works, just without saving
-  }
-});
-const cacheKey = (f) => `${CACHE_VERSION}|${fileKey(f)}`;
+// ---------- Learning from manual decisions ----------
+const sigmoid = (z) => 1 / (1 + Math.exp(-z));
+const predict = (model, x) => sigmoid(model.b + x.reduce((s, v, k) => s + v * model.w[k], 0));
 
-// Read many saved results in one transaction. Returns an array with null where nothing is saved.
-function cacheGetMany(db, keys) {
-  if (!db) return Promise.resolve(keys.map(() => null));
-  return new Promise((resolve) => {
-    const out = new Array(keys.length).fill(null);
-    try {
-      const tx = db.transaction(CACHE_STORE, "readonly");
-      const store = tx.objectStore(CACHE_STORE);
-      keys.forEach((k, i) => { const r = store.get(k); r.onsuccess = () => { out[i] = r.result || null; }; });
-      tx.oncomplete = () => resolve(out);
-      tx.onerror = () => resolve(out);
-      tx.onabort = () => resolve(out);
-    } catch (e) {
-      resolve(out);
+// Logistic regression with balanced classes and a little L2 regularisation. Small and fast: a few
+// thousand decisions train in well under a second.
+function trainModel(examples) {
+  const d = examples[0].x.length;
+  const n = examples.length;
+  const pos = examples.filter((e) => e.y === 1).length;
+  const weightOf = (y) => n / (2 * (y ? pos : n - pos));
+  const w = new Array(d).fill(0);
+  let b = 0;
+  for (let it = 0; it < 500; it++) {
+    const gw = new Array(d).fill(0);
+    let gb = 0;
+    for (const e of examples) {
+      const g = (predict({ w, b }, e.x) - e.y) * weightOf(e.y);
+      for (let k = 0; k < d; k++) gw[k] += g * e.x[k];
+      gb += g;
     }
-  });
+    for (let k = 0; k < d; k++) w[k] -= 0.5 * (gw[k] / n + 0.01 * w[k]);
+    b -= 0.5 * gb / n;
+  }
+  const model = { w, b };
+  const correct = examples.filter((e) => (predict(model, e.x) >= 0.5) === (e.y === 1)).length;
+  return { ...model, accuracy: correct / n };
 }
-function cachePut(db, key, value) {
-  if (!db) return Promise.resolve();
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(CACHE_STORE, "readwrite");
-      tx.objectStore(CACHE_STORE).put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();   // a full disk only means this photo is read again next time
-      tx.onabort = () => resolve();
-    } catch (e) {
-      resolve();
-    }
-  });
+
+const learningEnabled = () => { try { return localStorage.getItem(LEARN_ON_KEY) !== "0"; } catch (e) { return true; } };
+
+// Rebuild the learning state from the decision log: the latest decision per photo counts.
+async function refreshLearning() {
+  const entries = await getAll(STORE_LEARN);
+  const latest = new Map();
+  for (const e of entries) if (e.fv === FEATURE_VERSION && Array.isArray(e.features)) latest.set(e.key, e);
+  const examples = [...latest.values()]
+    .filter((e) => e.decision === "keep" || e.decision === "reject")
+    .map((e) => ({ x: e.features, y: e.decision === "keep" ? 1 : 0 }));
+  const keeps = examples.filter((e) => e.y === 1).length;
+  const enabled = learningEnabled();
+  learn = { entries: entries.length, n: examples.length, keeps, rejects: examples.length - keeps,
+    enabled, active: false, weight: 0, accuracy: null, model: null };
+  if (examples.length >= LEARN_MIN && keeps >= 5 && learn.rejects >= 5) {
+    learn.model = trainModel(examples.slice(-5000));
+    learn.accuracy = learn.model.accuracy;
+    learn.active = enabled;
+    learn.weight = enabled ? Math.min(0.5, examples.length / 200) : 0; // grows with data, never more than half
+  }
+  return learn;
 }
-function cacheClear(db) {
-  if (!db) return Promise.resolve();
-  return new Promise((resolve) => {
-    const tx = db.transaction(CACHE_STORE, "readwrite");
-    tx.objectStore(CACHE_STORE).clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => resolve();
+
+// ---------- Steps ----------
+function setStep(n) {
+  els.steps.querySelectorAll("li").forEach((li) => {
+    const s = Number(li.dataset.step);
+    li.classList.toggle("done", s < n);
+    li.classList.toggle("active", s === n);
   });
 }
 
 // ---------- File selection ----------
 function setChosen(list) {
+  if (running) {
+    setProgress(0, 1, "Please wait: culling is still running. Add more photos when it finishes.", true);
+    return;
+  }
   chosen = [...list].filter(isSupported).sort((a, b) => a.name.localeCompare(b.name));
   const count = chosen.length;
   const rawCount = chosen.filter(isRaw).length;
   els.picked.textContent = count
-    ? `${count} photo${count === 1 ? "" : "s"} ready` +
-      (rawCount ? ` (${rawCount} RAW: slower; JPEG is faster)` : "")
+    ? `${count} photo${count === 1 ? "" : "s"} added` + (rawCount ? ` (${rawCount} RAW: slower; JPEG is faster)` : "")
     : "No JPEG or RAW photos in that selection.";
-  els.start.disabled = count === 0 || running;
+  els.start.disabled = count === 0;
   const skipped = list.length - count;
   els.warn.textContent = skipped ? `${skipped} file(s) skipped: not JPEG or RAW.` : "";
   els.warn.classList.toggle("err", skipped > 0);
   if (count === 0) {
     setProgress(0, 1, "No JPEG or RAW photos in that selection. Choose again.", true);
-  } else {
-    setProgress(0, count, `${count} photo(s) selected. Nothing is uploaded: they are read on this computer. ` +
-      "Photos read before in this browser are instant. Press Start culling.");
+    return;
   }
+  runCulling(); // start straight away: no extra button to find
 }
 
 function showWorkspace(show) {
@@ -191,8 +288,8 @@ els.eye.addEventListener("input", () => (els.eyeVal.textContent = Number(els.eye
 
 els.clearCache.addEventListener("click", async () => {
   if (!confirm("Remove the saved previews and measurements of all photos from this browser? " +
-    "Your photos are not touched. Photos are read again the next time you add them.")) return;
-  await cacheClear(await cacheReady);
+    "Your photos and your learning history are not touched. Photos are read again the next time you add them.")) return;
+  await dbDo(STORE_PHOTOS, "readwrite", (s) => s.clear());
   setProgress(0, 1, "Saved previews removed from this browser.");
 });
 
@@ -244,7 +341,7 @@ function makeItem(file, meta) {
   const thumbUrl = URL.createObjectURL(meta.thumb);
   objectUrls.push(thumbUrl);
   return {
-    file, key: fileKey(file), name: file.name, thumbUrl,
+    file, key: fileKey(file), name: file.name, thumbUrl, hasFile: file instanceof Blob,
     sharpness: meta.sharpness, clipped: meta.clipped, hash: meta.hash,
     eyeOpen: meta.eyeOpen || [], eyesDone: !!meta.eyesDone,
   };
@@ -264,8 +361,7 @@ async function ingest(files, opts) {
   }
 
   setProgress(0, files.length, "Checking for photos already read in this browser...");
-  const db = await cacheReady;
-  const saved = await cacheGetMany(db, files.map(cacheKey));
+  const saved = await cacheGetMany(files.map(cacheKey));
   const items = new Array(files.length).fill(null);
   const todo = [];
   files.forEach((f, i) => {
@@ -337,7 +433,7 @@ async function ingest(files, opts) {
           }
           if (r.bitmap) r.bitmap.close();
           const meta = { sharpness: r.sharpness, clipped: r.clipped, hash: r.hash, eyeOpen, eyesDone: !!lm, thumb: r.thumb };
-          await cachePut(db, cacheKey(f), meta);
+          await cachePut(cacheKey(f), meta);
           items[r.id] = makeItem(f, meta);
           waitingForEyes--;
           finishOne(f.name);
@@ -359,7 +455,7 @@ async function ingest(files, opts) {
   return items;
 }
 
-// ---------- Ranking (same rules as rank.py) ----------
+// ---------- Ranking (same rules as rank.py, plus learning) ----------
 function percentileRank(values) {
   const n = values.length;
   const order = [...values.keys()].sort((a, b) => values[a] - values[b] || a - b);
@@ -399,7 +495,7 @@ function groupDuplicates(hashes, maxDistance) {
   return Array.from({ length: n }, (_, i) => find(i));
 }
 
-function rankItems(items, opts) {
+function rankItems(items, opts, learnState) {
   const n = items.length;
   const checks = opts.checks;
   const sharp = items.map((x) => x.sharpness);
@@ -407,19 +503,36 @@ function rankItems(items, opts) {
   const closedOf = items.map((x) => (checks.eyes ? x.eyeOpen.filter((o) => o < opts.eye).length : 0));
   const pSharp = percentileRank(sharp);
   const pClip = percentileRank(clip.map((c) => -c));
-  const score = items.map((_, i) => 0.7 * pSharp[i] + 0.3 * pClip[i]);
+  const ruleScore = items.map((_, i) => 0.7 * pSharp[i] + 0.3 * pClip[i]);
 
   const sorted = [...sharp].sort((a, b) => a - b);
   const median = n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+
+  const groups = checks.dups
+    ? groupDuplicates(items.map((x) => x.hash), opts.dup)
+    : items.map((_, i) => i);
+  const groupSize = new Map();
+  groups.forEach((g) => groupSize.set(g, (groupSize.get(g) || 0) + 1));
+
+  // Learning features: measured relative to this shoot, so they carry over between shoots.
+  const features = items.map((x, i) => {
+    const faces = x.eyeOpen.length;
+    const minOpen = faces ? Math.min(...x.eyeOpen) : 0.35;
+    const ratio = Math.max(-3, Math.min(3, Math.log((sharp[i] + 1) / (median + 1))));
+    return [
+      pSharp[i], pClip[i], Math.min(1, clip[i] * 5), ratio / 3,
+      Math.min(faces, 5) / 5, faces ? closedOf[i] / faces : 0, Math.min(1, minOpen / 0.35), faces ? 1 : 0,
+      Math.min(1, Math.log2(groupSize.get(groups[i])) / 4), ruleScore[i],
+    ];
+  });
+  const w = learnState && learnState.active ? learnState.weight : 0;
+  const learned = w ? features.map((f) => predict(learnState.model, f)) : null;
+  const score = items.map((_, i) => (w ? (1 - w) * ruleScore[i] + w * learned[i] : ruleScore[i]));
 
   const flagged = items.map((x, i) =>
     (checks.sharp && sharp[i] < 0.3 * median) ||
     (checks.expo && clip[i] > 0.2) ||
     (checks.eyes && closedOf[i] > 0));
-
-  const groups = checks.dups
-    ? groupDuplicates(items.map((x) => x.hash), opts.dup)
-    : items.map((_, i) => i);
 
   // Tier: 0 = pick (best good photo in its group), 1 = duplicate, 2 = flagged.
   const tier = new Array(n).fill(2);
@@ -449,23 +562,15 @@ function rankItems(items, opts) {
       const size = byGroup.get(groups[i]).length;
       reasons.push(size > 1 ? `Best of ${size} similar frames` : "Unique frame, sharp and well exposed");
     }
+    if (learned && learned[i] >= 0.75) reasons.push("Learning: like photos you kept before");
+    if (learned && learned[i] <= 0.25) reasons.push("Learning: like photos you rejected before");
     return {
-      file: x.name,
-      fileObj: x.file,
-      key: x.key,
-      url: x.thumbUrl,
-      tier: tier[i],
-      group: groups[i],
-      score: score[i],
-      sharpness: x.sharpness,
-      clipped: x.clipped,
-      faces,
-      closed: closedOf[i],
-      flagged: flagged[i],
-      reasons,
+      file: x.name, fileObj: x.file, hasFile: x.hasFile, key: x.key, url: x.thumbUrl,
+      tier: tier[i], group: groups[i], score: score[i], learned: learned ? learned[i] : null,
+      sharpness: x.sharpness, clipped: x.clipped, faces, closed: closedOf[i], flagged: flagged[i],
+      features: features[i], reasons,
       decision: null,   // "keep", "reject", or null for automatic
-      pick: false,
-      rank: 0,
+      pick: false, rank: 0,
     };
   });
   rows.sort((a, b) => a.tier - b.tier || b.score - a.score);
@@ -479,7 +584,7 @@ function rankItems(items, opts) {
     if (r.tier === 0) rankOf.set(r.group, r.rank);
   });
   rows.forEach((r) => {
-    if (r.tier === 1 && rankOf.has(r.group)) r.reasons = [`Near-duplicate of pick #${rankOf.get(r.group)}`];
+    if (r.tier === 1 && rankOf.has(r.group)) r.reasons[0] = `Near-duplicate of pick #${rankOf.get(r.group)}`;
   });
   return rows;
 }
@@ -489,7 +594,7 @@ function rerank() {
   if (!lastItems.length) return;
   const opts = readOptions();
   const keepPreview = previewRow && previewRow.key;
-  lastRows = rankItems(lastItems, opts);
+  lastRows = rankItems(lastItems, opts, learn);
   const saved = loadDecisions();
   lastRows.forEach((r) => {
     const d = saved[r.key];
@@ -502,7 +607,7 @@ function rerank() {
   }
   const missingEyes = opts.checks.eyes ? lastItems.filter((x) => !x.eyesDone).length : 0;
   if (missingEyes) {
-    els.warn.textContent = `The eye check has not run on ${missingEyes} photo(s). Press Start culling to run it; ` +
+    els.warn.textContent = `The eye check has not run on ${missingEyes} photo(s). Press Run again to run it; ` +
       "photos already read are not read again.";
     els.warn.classList.remove("err");
   }
@@ -512,8 +617,11 @@ let rerankTimer = null;
 function scheduleRerank() {
   if (!lastItems.length || running) return;
   clearTimeout(rerankTimer);
-  rerankTimer = setTimeout(() => {
+  rerankTimer = setTimeout(async () => {
+    await refreshLearning();
     rerank();
+    const session = await settingGet("session");
+    if (session) settingPut("session", { ...session, settings: readOptions() });
     els.status.textContent = `Re-ranked with the new settings: ${lastRows.length} photos, ` +
       `${lastRows.filter(isShortlisted).length} shortlisted.`;
   }, 200);
@@ -538,6 +646,8 @@ function matchesFilter(r, f) {
   }
 }
 
+const canPickFolder = () => "showDirectoryPicker" in window;
+
 function updateStats(rows) {
   const count = (fn) => rows.filter(fn).length;
   const short = count(isShortlisted);
@@ -553,16 +663,23 @@ function updateStats(rows) {
   els.nDup.textContent = dup;
   els.nBad.textContent = bad;
   els.nRej.textContent = rej;
-  const canPickFolder = "showDirectoryPicker" in window;
-  els.saveFolder.disabled = short === 0 || !canPickFolder;
-  els.saveFolder.title = canPickFolder
+  const connected = rows.every((r) => r.hasFile);
+  els.saveFolder.disabled = short === 0 || !canPickFolder() || !connected;
+  els.saveFolder.title = canPickFolder()
     ? "Save the shortlisted photos into a folder you choose"
     : "Folder saving needs Chrome or Edge. Use Export shortlist (ZIP) instead.";
-  els.copyRaw.disabled = short === 0 || !canPickFolder;
-  els.copyRaw.title = canPickFolder
-    ? "Choose your RAW folder: the RAW files with the same names as the shortlist are copied into a new SHORTLISTED_RAW folder inside it"
+  els.copyRaw.disabled = short === 0 || !canPickFolder();
+  els.copyRaw.title = canPickFolder()
+    ? "Copy the RAW files with the same names as the shortlist"
     : "Copying RAW files needs Chrome or Edge. Use Export names list instead.";
-  els.dlPicks.disabled = short === 0;
+  els.dlPicks.disabled = short === 0 || !connected;
+  if (!connected) {
+    els.saveFolder.title = els.dlPicks.title =
+      "Restored session: add the same photos again (it takes seconds) to save or ZIP the JPEGs.";
+  } else {
+    els.dlPicks.title = "Download the shortlisted photos as one ZIP";
+  }
+  els.sessionSave.disabled = rows.length === 0;
   els.dlNames.disabled = short === 0;
   els.dlCsv.disabled = rows.length === 0;
 }
@@ -641,7 +758,7 @@ function renderGrid() {
   if (!visible.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = lastRows.length ? "No photos in this view." : "";
+    empty.textContent = lastRows.length ? "No photos in this view." : "Reading your photos. The ranked photos appear here when reading finishes.";
     frag.append(empty);
   } else {
     visible.forEach((r, idx) => frag.append(makeCard(r, idx)));
@@ -732,6 +849,7 @@ async function fullImageUrl(r) {
     URL.revokeObjectURL(previewFullUrl);
     previewFullUrl = null;
   }
+  if (!r.hasFile) return null; // restored session: only the small preview is available
   let blob = r.fileObj;
   if (RAW_EXT.test(r.file)) {
     try { blob = rawPreviews(await r.fileObj.arrayBuffer())[0] || null; } catch (e) { blob = null; }
@@ -756,6 +874,7 @@ function renderPreview() {
     ["Faces", String(r.faces)],
     ["Closed eyes", String(r.closed)],
   ];
+  if (r.learned !== null) items.push(["Learning says", `${Math.round(r.learned * 100)}% keep`]);
   els.modalMeta.replaceChildren(...items.flatMap(([k, v]) => {
     const dt = document.createElement("dt");
     dt.textContent = k;
@@ -808,11 +927,122 @@ els.modalReject.addEventListener("click", () => previewRow && setDecision(previe
 els.modalPrev.addEventListener("click", () => stepPreview(-1));
 els.modalNext.addEventListener("click", () => stepPreview(1));
 
+// ---------- Learning & history panel ----------
+function fmtDate(t) {
+  return new Date(t).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+async function renderLearningPanel() {
+  await refreshLearning();
+  const runs = await getAll(STORE_RUNS);
+  const entries = await getAll(STORE_LEARN);
+  const photosCulled = runs.reduce((s, r) => s + (r.photos || 0), 0);
+  const stat = (label, value) => {
+    const d = document.createElement("div");
+    d.className = "lstat";
+    const v = document.createElement("b");
+    v.textContent = value;
+    const l = document.createElement("span");
+    l.textContent = label;
+    d.append(v, l);
+    return d;
+  };
+  els.learnStats.replaceChildren(
+    stat("cullings done", runs.length),
+    stat("photos culled", photosCulled.toLocaleString()),
+    stat("manual decisions logged", entries.length.toLocaleString()),
+    stat("photos learned from", `${learn.n} (${learn.keeps} kept, ${learn.rejects} rejected)`),
+  );
+  els.learnToggle.checked = learn.enabled;
+  if (!learn.model) {
+    const need = Math.max(0, LEARN_MIN - learn.n);
+    els.learnStatus.textContent = `Not learning yet. It starts after ${LEARN_MIN} decisions with at least 5 keeps and 5 rejects` +
+      (need ? ` (${need} more decisions needed).` : " (more keeps or rejects needed).");
+  } else if (!learn.enabled) {
+    els.learnStatus.textContent = "Learning is switched off. Your decisions are still logged.";
+  } else {
+    els.learnStatus.textContent = `Learning is on. It counts for ${Math.round(learn.weight * 100)}% of each photo's score ` +
+      `and agrees with ${Math.round(learn.accuracy * 100)}% of your past decisions. The share grows as you make more decisions, up to 50%.`;
+  }
+  const changesByRun = new Map();
+  entries.forEach((e) => changesByRun.set(e.run, (changesByRun.get(e.run) || 0) + 1));
+  const rows = runs.slice(-25).reverse().map((r) => {
+    const tr = document.createElement("tr");
+    [fmtDate(r.t), r.photos, r.shortlisted, changesByRun.get(r.id) || 0, formatDuration(r.seconds),
+      r.learnWeight ? `${Math.round(r.learnWeight * 100)}%` : "off"].forEach((v) => {
+      const td = document.createElement("td");
+      td.textContent = String(v);
+      tr.append(td);
+    });
+    return tr;
+  });
+  if (!rows.length) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.textContent = "No cullings yet.";
+    tr.append(td);
+    rows.push(tr);
+  }
+  els.learnRuns.replaceChildren(...rows);
+}
+
+els.learnOpen.addEventListener("click", async () => {
+  await renderLearningPanel();
+  els.learnModal.classList.add("show");
+});
+els.learnClose.addEventListener("click", () => els.learnModal.classList.remove("show"));
+els.learnModal.addEventListener("click", (e) => { if (e.target === els.learnModal) els.learnModal.classList.remove("show"); });
+els.learnToggle.addEventListener("change", async () => {
+  try { localStorage.setItem(LEARN_ON_KEY, els.learnToggle.checked ? "1" : "0"); } catch (e) { /* blocked */ }
+  await renderLearningPanel();
+  rerank();
+});
+els.learnExport.addEventListener("click", async () => {
+  const data = { app: "KUMARSPHOTO Culling Studio", format: 1, exported: new Date().toISOString(),
+    learning: await getAll(STORE_LEARN), runs: await getAll(STORE_RUNS) };
+  saveBlob(new Blob([JSON.stringify(data)], { type: "application/json" }),
+    `kumarsphoto-learning-${new Date().toISOString().slice(0, 10)}.json`);
+});
+els.learnImport.addEventListener("click", () => els.learnImportFile.click());
+els.learnImportFile.addEventListener("change", async () => {
+  const f = els.learnImportFile.files[0];
+  els.learnImportFile.value = "";
+  if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    if (data.app !== "KUMARSPHOTO Culling Studio" || !Array.isArray(data.learning)) throw new Error("not a learning file");
+    const strip = ({ id, ...rest }) => rest; // new ids here, so imported entries never overwrite local ones
+    await dbDo(STORE_LEARN, "readwrite", (s) => { data.learning.forEach((e) => s.add({ ...strip(e), run: null, imported: true })); });
+    await dbDo(STORE_RUNS, "readwrite", (s) => { (data.runs || []).forEach((r) => s.add({ ...strip(r), imported: true })); });
+    await renderLearningPanel();
+    rerank();
+    alert(`Imported ${data.learning.length} decisions and ${(data.runs || []).length} cullings.`);
+  } catch (err) {
+    alert("Could not import that file: " + err.message);
+  }
+});
+els.learnReset.addEventListener("click", async () => {
+  if (!confirm("Delete all logged decisions and culling history from this browser? Learning starts again from zero. " +
+    "Export first if you want a copy.")) return;
+  await dbDo(STORE_LEARN, "readwrite", (s) => s.clear());
+  await dbDo(STORE_RUNS, "readwrite", (s) => s.clear());
+  await renderLearningPanel();
+  rerank();
+});
+
 // Keyboard: K keep, X reject, Space tick for a bulk action, arrows move, Enter opens, Esc closes.
+const anyDialogOpen = () => [helpEl, els.learnModal, els.rawModal].some((m) => m.classList.contains("show"));
 document.addEventListener("keydown", (e) => {
   if (e.target.matches && e.target.matches("input:not(.tick), select, textarea")) return;
-  if (e.key === "Escape") { closeHelp(); closePreview(); return; }
-  if (helpEl.classList.contains("show")) return; // no culling keys while the guide is open
+  if (e.key === "Escape") {
+    closeHelp();
+    els.learnModal.classList.remove("show");
+    els.rawModal.classList.remove("show");
+    closePreview();
+    return;
+  }
+  if (anyDialogOpen()) return; // no culling keys while a dialog is open
   if (!visible.length || !els.workspace.classList.contains("show")) return;
   const current = previewRow || visible[selectedIdx] || visible[0];
   const key = e.key.toLowerCase();
@@ -885,6 +1115,7 @@ els.saveFolder.addEventListener("click", async () => {
       setProgress(i + 1, list.length, `Saved ${i + 1} of ${list.length}`);
     }
     setProgress(list.length, list.length, `Saved ${list.length} shortlisted photo(s) to the folder you chose.`);
+    setStep(4);
   } catch (err) {
     setProgress(0, 1, "Saving stopped: " + err.message, true);
     console.error(err);
@@ -905,30 +1136,89 @@ async function freeFolderName(dir, base) {
   throw new Error(`too many ${base} folders`);
 }
 
-// Copy the RAW files that match the shortlist (same file name, any RAW extension) into a new
-// SHORTLISTED_RAW folder inside the RAW folder. The RAW files are copied, never moved or changed.
+// ---------- RAW copy ----------
+// The RAW folder and the destination folder are remembered (Chrome and Edge keep folder access between
+// visits when you choose "Allow on every visit"), so after the first time the copy is one click.
+let rawSrc = null;
+let rawDst = null;
+const rawDestMode = () => (document.querySelector('input[name="rawDest"]:checked') || {}).value || "inside";
+
+async function permission(handle, mode) {
+  if (!handle) return "none";
+  try { return await handle.queryPermission({ mode }); } catch (e) { return "prompt"; }
+}
+
+async function updateRawDialog() {
+  const inside = rawDestMode() === "inside";
+  const n = shortlistRows().length;
+  els.rawIntro.textContent = `Copies the RAW files with the same names as your ${n} shortlisted photo(s), ` +
+    "for example DSC01234.jpg and DSC01234.ARW, into a new SHORTLISTED_RAW folder. RAW files are copied, never moved.";
+  const srcMode = inside ? "readwrite" : "read";
+  const srcState = await permission(rawSrc, srcMode);
+  const dstState = inside ? "granted" : await permission(rawDst, "readwrite");
+  els.rawSrcName.textContent = rawSrc ? `${rawSrc.name}${srcState === "granted" ? "  ✓" : ""}` : "Not chosen";
+  els.rawSrcAllow.hidden = !rawSrc || srcState === "granted";
+  els.rawDstRow.hidden = inside;
+  els.rawDstName.textContent = rawDst ? `${rawDst.name}${dstState === "granted" ? "  ✓" : ""}` : "Not chosen";
+  els.rawDstAllow.hidden = inside || !rawDst || dstState === "granted";
+  els.rawGo.disabled = !(srcState === "granted" && dstState === "granted") || n === 0;
+}
+
 els.copyRaw.addEventListener("click", async () => {
-  const list = shortlistRows();
-  if (!list.length) return;
-  if (!("showDirectoryPicker" in window)) {
+  if (!canPickFolder()) {
     setProgress(0, 1, "Copying RAW files needs Chrome or Edge on a computer. Use Export names list instead.", true);
     return;
   }
-  let rawDir;
-  setProgress(0, 1, "Choose the folder that holds the RAW files of this shoot...");
+  rawSrc = rawSrc || (await settingGet("rawSource")) || null;
+  rawDst = rawDst || (await settingGet("rawDest")) || null;
+  let saved = "inside";
+  try { saved = localStorage.getItem(RAW_DEST_KEY) || "inside"; } catch (e) { /* blocked */ }
+  const radio = document.querySelector(`input[name="rawDest"][value="${saved}"]`);
+  if (radio) radio.checked = true;
+  await updateRawDialog();
+  els.rawModal.classList.add("show");
+});
+els.rawClose.addEventListener("click", () => els.rawModal.classList.remove("show"));
+els.rawModal.addEventListener("click", (e) => { if (e.target === els.rawModal) els.rawModal.classList.remove("show"); });
+document.querySelectorAll('input[name="rawDest"]').forEach((r) => r.addEventListener("change", () => {
+  try { localStorage.setItem(RAW_DEST_KEY, rawDestMode()); } catch (e) { /* blocked */ }
+  updateRawDialog();
+}));
+els.rawSrcPick.addEventListener("click", async () => {
   try {
-    rawDir = await window.showDirectoryPicker({ id: "kumars-raw", mode: "readwrite" });
-  } catch (e) {
-    if (e && e.name === "AbortError") setProgress(0, 1, "RAW copy cancelled.");
-    else setProgress(0, 1, "Could not open that folder: " + (e && e.message), true);
-    return;
-  }
+    rawSrc = await window.showDirectoryPicker({ id: "kumars-raw", mode: rawDestMode() === "inside" ? "readwrite" : "read" });
+    await settingPut("rawSource", rawSrc);
+  } catch (e) { /* cancelled */ }
+  updateRawDialog();
+});
+els.rawDstPick.addEventListener("click", async () => {
+  try {
+    rawDst = await window.showDirectoryPicker({ id: "kumars-raw-dest", mode: "readwrite" });
+    await settingPut("rawDest", rawDst);
+  } catch (e) { /* cancelled */ }
+  updateRawDialog();
+});
+els.rawSrcAllow.addEventListener("click", async () => {
+  try { await rawSrc.requestPermission({ mode: rawDestMode() === "inside" ? "readwrite" : "read" }); } catch (e) { /* denied */ }
+  updateRawDialog();
+});
+els.rawDstAllow.addEventListener("click", async () => {
+  try { await rawDst.requestPermission({ mode: "readwrite" }); } catch (e) { /* denied */ }
+  updateRawDialog();
+});
+
+els.rawGo.addEventListener("click", async () => {
+  const list = shortlistRows();
+  if (!list.length || !rawSrc) return;
+  const destRoot = rawDestMode() === "inside" ? rawSrc : rawDst;
+  if (!destRoot) return;
+  els.rawModal.classList.remove("show");
   els.warn.textContent = "";
   els.warn.classList.remove("err");
   try {
-    setProgress(0, 1, `Looking for RAW files in "${rawDir.name}"...`);
+    setProgress(0, 1, `Looking for RAW files in "${rawSrc.name}"...`);
     const rawByStem = new Map();
-    for await (const handle of rawDir.values()) {
+    for await (const handle of rawSrc.values()) {
       if (handle.kind === "file" && ANY_RAW_EXT.test(handle.name)) {
         const stem = stemOf(handle.name);
         if (!rawByStem.has(stem)) rawByStem.set(stem, handle);
@@ -936,13 +1226,13 @@ els.copyRaw.addEventListener("click", async () => {
     }
     const { matched, missing } = matchRaw(list, rawByStem);
     if (!matched.length) {
-      setProgress(0, 1, `No matching RAW files in "${rawDir.name}". RAW names must match the photo names, ` +
+      setProgress(0, 1, `No matching RAW files in "${rawSrc.name}". RAW names must match the photo names, ` +
         "for example DSC01234.jpg and DSC01234.ARW.", true);
       return;
     }
     const position = new Map(list.map((r, i) => [r, i]));
-    const outName = await freeFolderName(rawDir, "SHORTLISTED_RAW");
-    const outDir = await rawDir.getDirectoryHandle(outName, { create: true });
+    const outName = await freeFolderName(destRoot, `SHORTLISTED_RAW ${new Date().toISOString().slice(0, 10)}`);
+    const outDir = await destRoot.getDirectoryHandle(outName, { create: true });
     for (let i = 0; i < matched.length; i++) {
       const { row, raw } = matched[i];
       setProgress(i, matched.length, `Copying RAW ${i + 1} of ${matched.length}: ${raw.name}`);
@@ -951,8 +1241,8 @@ els.copyRaw.addEventListener("click", async () => {
       await writable.write(await raw.getFile());
       await writable.close();
     }
-    setProgress(matched.length, matched.length,
-      `Copied ${matched.length} RAW file(s) into "${rawDir.name}/${outName}".`);
+    setProgress(matched.length, matched.length, `Copied ${matched.length} RAW file(s) into "${destRoot.name}/${outName}".`);
+    setStep(4);
     if (missing.length) {
       const shown = missing.slice(0, 8).map((r) => r.file).join(", ") + (missing.length > 8 ? " and more" : "");
       els.warn.textContent = `${missing.length} shortlisted photo(s) have no RAW file with the same name: ${shown}.`;
@@ -969,6 +1259,7 @@ els.dlNames.addEventListener("click", () => {
   if (!list.length) return;
   saveBlob(new Blob([list.map((r) => r.file).join("\n") + "\n"], { type: "text/plain" }), "shortlist-names.txt");
   setProgress(1, 1, `Names list ready: ${list.length} file name(s) saved as shortlist-names.txt.`);
+  setStep(4);
 });
 
 els.dlPicks.addEventListener("click", async () => {
@@ -982,6 +1273,7 @@ els.dlPicks.addEventListener("click", async () => {
       setProgress(Math.round(m.percent), 100, `Building a ZIP of ${list.length} shortlisted photo(s)...`));
     saveBlob(blob, "SHORTLISTED.zip");
     setProgress(1, 1, `ZIP ready: ${list.length} shortlisted photo(s) downloaded as SHORTLISTED.zip.`);
+    setStep(4);
   } catch (err) {
     setProgress(0, 1, "ZIP failed: " + err.message, true);
     console.error(err);
@@ -990,14 +1282,115 @@ els.dlPicks.addEventListener("click", async () => {
 
 els.dlCsv.addEventListener("click", () => {
   const header = ["rank", "file", "result", "decision", "shortlisted", "score", "sharpness",
-    "clipped_fraction", "faces", "closed_faces", "reasons"];
+    "clipped_fraction", "faces", "closed_faces", "learned_keep", "reasons"];
   const lines = [header.join(",")];
   for (const r of lastRows) {
     lines.push([r.rank, r.file, TIER_NAMES[r.tier], r.decision || "automatic",
       isShortlisted(r), r.score.toFixed(4), r.sharpness.toFixed(2), r.clipped.toFixed(4),
-      r.faces, r.closed, r.reasons.join("; ")].map(csvEscape).join(","));
+      r.faces, r.closed, r.learned === null ? "" : r.learned.toFixed(2), r.reasons.join("; ")].map(csvEscape).join(","));
   }
   saveBlob(new Blob([lines.join("\n") + "\n"], { type: "text/csv" }), "culling-report.csv");
+});
+
+// ---------- Session: saved automatically, restored after a refresh ----------
+// The session is the list of photos in the last culling plus the settings. The measurements, previews and
+// decisions are saved separately as each photo is read, so a refresh or a closed tab loses nothing.
+const fileStub = (f) => ({ name: f.name, size: f.size, lastModified: f.lastModified });
+
+function saveSession(files, opts, extra = {}) {
+  return settingPut("session", { t: Date.now(), files: files.map(fileStub), settings: opts, ...extra });
+}
+
+function applyOptions(o) {
+  if (!o) return;
+  els.target.value = o.top;
+  els.dup.value = String(o.dup);
+  els.eye.value = o.eye;
+  els.eyeVal.textContent = Number(o.eye).toFixed(2);
+  if (o.checks) {
+    els.ckSharp.checked = !!o.checks.sharp;
+    els.ckExpo.checked = !!o.checks.expo;
+    els.ckEyes.checked = !!o.checks.eyes;
+    els.ckDups.checked = !!o.checks.dups;
+  }
+}
+
+// Show the last session again from the saved previews and measurements. Photos that were not read before
+// the page closed are listed, and are read when the same photos are added again.
+async function restoreSession() {
+  const session = await settingGet("session");
+  if (!session || !session.files || !session.files.length) return false;
+  applyOptions(session.settings);
+  const stubs = session.files;
+  const saved = await cacheGetMany(stubs.map(cacheKey));
+  const items = [];
+  stubs.forEach((f, i) => { if (saved[i] && saved[i].thumb) items.push(makeItem(f, saved[i])); });
+  const missing = stubs.length - items.length;
+  if (!items.length) {
+    els.picked.textContent = `Last session (${stubs.length} photos) was not read yet. Add the same photos to continue.`;
+    return false;
+  }
+  lastItems = items;
+  currentRunId = session.runId ?? null;
+  showWorkspace(true);
+  await refreshLearning();
+  rerank();
+  setStep(3);
+  const when = fmtDate(session.t);
+  setProgress(items.length, stubs.length,
+    `Restored your session from ${when}: ${items.length} photos, ${shortlistRows().length} shortlisted, decisions kept.`);
+  els.warn.textContent = (missing
+    ? `${missing} photo(s) were not read before the page closed. Add the same photos again to finish; the ${items.length} already read are not read again. `
+    : "") + "To save or ZIP the JPEGs, add the same photos again: it takes seconds. RAW copy, names list and report work now.";
+  els.warn.classList.remove("err");
+  els.picked.textContent = `Restored ${items.length} of ${stubs.length} photos from ${when}.`;
+  els.sessionNote.textContent = `Session saved automatically · ${when}`;
+  return true;
+}
+
+// A session file: the photo list, settings and decisions, to keep a copy or continue in another browser.
+els.sessionSave.addEventListener("click", () => {
+  if (!lastRows.length) return;
+  const decisions = {};
+  lastRows.forEach((r) => { if (r.decision) decisions[r.key] = r.decision; });
+  const data = { app: "KUMARSPHOTO Culling Studio", format: "session", version: 1, saved: new Date().toISOString(),
+    settings: readOptions(), files: lastItems.map((x) => fileStub(x.file)), decisions,
+    shortlist: shortlistRows().map((r) => r.file) };
+  saveBlob(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }),
+    `culling-session-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.json`);
+  setProgress(1, 1, `Session file saved: ${lastRows.length} photos, ${Object.keys(decisions).length} decisions.`);
+});
+els.sessionOpen.addEventListener("click", () => els.sessionFile.click());
+els.sessionFile.addEventListener("change", async () => {
+  const f = els.sessionFile.files[0];
+  els.sessionFile.value = "";
+  if (!f || running) return;
+  try {
+    const data = JSON.parse(await f.text());
+    if (data.app !== "KUMARSPHOTO Culling Studio" || data.format !== "session" || !Array.isArray(data.files)) {
+      throw new Error("not a culling session file");
+    }
+    const map = loadDecisions();
+    Object.assign(map, data.decisions || {});
+    saveDecisions(map);
+    await settingPut("session", { t: Date.parse(data.saved) || Date.now(), files: data.files, settings: data.settings });
+    applyOptions(data.settings);
+    const ok = await restoreSession();
+    if (!ok) {
+      showWorkspace(false);
+      setProgress(0, 1, `Session opened: ${data.files.length} photos and ${Object.keys(data.decisions || {}).length} decisions. ` +
+        "This browser has no previews of them yet, so add the same photos to continue.");
+    }
+  } catch (err) {
+    setProgress(0, 1, "Could not open that session file: " + err.message, true);
+  }
+});
+
+// While photos are being read, ask before the page is closed or refreshed. Work is saved either way.
+window.addEventListener("beforeunload", (e) => {
+  if (!running) return;
+  e.preventDefault();
+  e.returnValue = "";
 });
 
 // ---------- Main flow ----------
@@ -1015,7 +1408,7 @@ function readOptions() {
   };
 }
 
-els.start.addEventListener("click", async () => {
+async function runCulling() {
   if (!chosen.length || running) return;
   running = true;
   const opts = readOptions();
@@ -1032,12 +1425,15 @@ els.start.addEventListener("click", async () => {
   currentFilter = "all";
   refreshTabCounts();
   updateStats([]);
-  els.results.replaceChildren();
+  renderGrid();
   els.warn.textContent = "";
   els.warn.classList.remove("err");
   els.start.disabled = true;
   showWorkspace(true);
+  setStep(2);
   setProgress(0, files.length, `Starting with ${files.length} photo(s)...`);
+  await saveSession(files, opts); // a refresh from here on restores whatever has been read
+  els.sessionNote.textContent = "Session saved automatically as photos are read";
 
   try {
     const items = await ingest(files, opts);
@@ -1053,12 +1449,23 @@ els.start.addEventListener("click", async () => {
       return;
     }
     setProgress(lastItems.length, lastItems.length, "Ranking photos...");
+    await refreshLearning();
     running = false;
     rerank();
     const secs = (performance.now() - t0) / 1000;
+    const shortlisted = shortlistRows().length;
+    currentRunId = await dbDo(STORE_RUNS, "readwrite", (s) => s.add({
+      t: Date.now(), photos: lastItems.length, fromSaved: null, shortlisted, top: opts.top,
+      settings: opts, seconds: secs, learnWeight: learn.weight, learnN: learn.n,
+    })) ?? null;
+    await saveSession(files, opts, { runId: currentRunId });
+    els.sessionNote.textContent = `Session saved automatically · ${fmtDate(Date.now())}`;
+    const learnNote = learn.active ? ` Learning from ${learn.n} of your past decisions is on.` : "";
     setProgress(lastItems.length, lastItems.length,
-      `Done in ${formatDuration(secs)}. ${lastRows.length} photos ranked, ${shortlistRows().length} shortlisted. ` +
+      `Done in ${formatDuration(secs)}. ${lastRows.length} photos ranked, ${shortlisted} shortlisted.${learnNote} ` +
       "Change any setting to re-rank instantly.");
+    setStep(3);
+    els.start.textContent = "Run again";
   } catch (err) {
     setProgress(0, 1, "Something went wrong: " + err.message, true);
     console.error(err);
@@ -1066,4 +1473,8 @@ els.start.addEventListener("click", async () => {
     running = false;
     els.start.disabled = chosen.length === 0;
   }
-});
+}
+els.start.addEventListener("click", runCulling);
+
+setStep(1);
+refreshLearning().then(() => restoreSession());
