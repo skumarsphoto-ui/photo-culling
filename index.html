@@ -15,6 +15,7 @@
     --radius: 14px; --shadow: 0 10px 30px rgba(0, 0, 0, .35);
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html, body { height: 100%; margin: 0; }
   body {
     font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -36,6 +37,7 @@
   .brand .logo { width: 30px; height: 30px; border-radius: 9px; background: var(--accent-grad); display: grid; place-items: center; box-shadow: 0 4px 14px rgba(124,108,255,.45); }
   .brand .logo svg { width: 18px; height: 18px; }
   .brand-sub { font-weight: 600; color: var(--accent2); }
+  header > *, .brand > span, .steps li { white-space: nowrap; }
   .spacer { flex: 1; }
   .pill { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px; background: rgba(52,211,153,.08); border: 1px solid rgba(52,211,153,.25); color: #9ee6c7; font-size: 12px; }
   .pill i { width: 7px; height: 7px; border-radius: 50%; background: var(--pick); box-shadow: 0 0 8px var(--pick); }
@@ -127,7 +129,7 @@
   .warn.err, .progress .top .err { color: var(--bad); }
 
   /* Stats */
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 14px 20px 0; }
+  .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; padding: 14px 20px 0; }
   .stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 16px; position: relative; overflow: hidden; }
   .stat::after { content: ""; position: absolute; inset: auto 0 0 0; height: 2px; background: var(--line2); }
   .stat.pick::after { background: var(--pick); } .stat.dup::after { background: var(--dup); } .stat.bad::after { background: var(--bad); }
@@ -234,6 +236,21 @@
   .switch { display: flex; align-items: center; gap: 10px; font-weight: 600; cursor: pointer; }
   .switch input { width: 16px; height: 16px; accent-color: var(--accent); }
 
+  /* People and versions */
+  .people { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 12px; }
+  .person { background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 10px; display: grid; gap: 6px; justify-items: center; text-align: center; }
+  .person.couple { border-color: var(--accent); } .person.family { border-color: rgba(52,211,153,.5); }
+  .person.hide { opacity: .5; } .person.missing small { color: var(--dup); } .person.merging { box-shadow: 0 0 0 2px var(--accent2); }
+  .person .face { width: 84px; height: 84px; border-radius: 50%; border: 0; padding: 0; overflow: hidden; cursor: pointer; background: #050608; }
+  .person .face img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .person small { color: var(--muted); font-size: 11.5px; }
+  .person select { width: 100%; padding: 5px 6px; border-radius: 8px; border: 1px solid var(--line2); background: var(--bg2); font-size: 12px; }
+  .version { border: 1px solid var(--line2); background: var(--panel2); color: var(--muted); border-radius: 999px; padding: 2px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+  .version:hover { color: var(--text); }
+  .versions section { border-top: 1px solid var(--line); padding: 14px 0 2px; }
+  .versions h3 { margin: 0; font-size: 15px; } .versions small { color: var(--muted); }
+  .versions ul { margin: 8px 0 10px; line-height: 1.55; }
+
   /* RAW copy dialog */
   .raw-opt { display: flex; gap: 10px; align-items: flex-start; padding: 11px 13px; border: 1px solid var(--line2); border-radius: 12px; margin-bottom: 8px; cursor: pointer; }
   .raw-opt input { margin-top: 3px; accent-color: var(--accent); }
@@ -242,7 +259,8 @@
   .raw-row .lbl { color: var(--muted); font-size: 12px; width: 92px; flex: 0 0 92px; }
   .raw-row .val { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-  @media (max-width: 1100px) { .steps { display: none; } }
+  @media (max-width: 1560px) { header .pill { display: none; } }
+  @media (max-width: 1240px) { .steps { display: none; } }
   @media (max-width: 900px) {
     aside { width: 240px; flex-basis: 240px; }
     .stats { grid-template-columns: repeat(2, 1fr); }
@@ -256,6 +274,7 @@
   <div class="brand">
     <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" aria-hidden="true"><path d="M3 8a2 2 0 0 1 2-2h2l2-2h6l2 2h2a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="3.5"/></svg></div>
     <span>KUMARSPHOTO <span class="brand-sub">Culling Studio</span></span>
+    <button class="version" id="versionOpen" type="button" title="What changed in each version"></button>
   </div>
   <div class="spacer"></div>
   <ol class="steps" id="steps" aria-label="Progress">
@@ -265,6 +284,7 @@
     <li data-step="4">Export</li>
   </ol>
   <div class="spacer"></div>
+  <button class="btn ghost" id="peopleOpen" type="button">People</button>
   <button class="btn ghost" id="learnOpen" type="button">Learning &amp; history</button>
   <button class="btn ghost" id="helpOpen" type="button">How to use</button>
   <div class="pill"><i></i> Photos stay on this computer</div>
@@ -289,6 +309,22 @@
         <small>Example: 1,000 photos and you want 200? Enter 200.</small>
       </div>
       <div class="field">
+        <label for="mode">What to look for</label>
+        <select id="mode">
+          <option value="event" selected>Wedding or event: cover everyone</option>
+          <option value="quality">Best quality only</option>
+        </select>
+        <small>Cover everyone: each person and group first, with more of the couple and family.</small>
+      </div>
+      <div class="field">
+        <label for="focus">Blur check</label>
+        <select id="focus">
+          <option value="relaxed">Relaxed: only clearly blurred</option>
+          <option value="balanced" selected>Balanced</option>
+          <option value="strict">Strict: also slightly soft</option>
+        </select>
+      </div>
+      <div class="field">
         <label for="dup">Duplicate grouping</label>
         <select id="dup">
           <option value="6">Strict: only near-identical frames</option>
@@ -305,9 +341,9 @@
 
     <div class="card-s">
       <h3>Checks</h3>
-      <label class="check"><input type="checkbox" id="ckSharp" checked><span><b>Focus and sharpness</b><em>Flags blurry frames</em></span></label>
+      <label class="check"><input type="checkbox" id="ckSharp" checked><span><b>Focus and sharpness</b><em>Flags photos where faces are blurred</em></span></label>
       <label class="check"><input type="checkbox" id="ckExpo" checked><span><b>Exposure</b><em>Flags blown or crushed areas</em></span></label>
-      <label class="check"><input type="checkbox" id="ckEyes" checked><span><b>Eyes open</b><em>Flags frames with closed eyes</em></span></label>
+      <label class="check"><input type="checkbox" id="ckEyes" checked><span><b>Eyes open</b><em>Flags photos where everyone's eyes are closed</em></span></label>
       <label class="check"><input type="checkbox" id="ckDups" checked><span><b>Duplicates</b><em>Groups similar frames</em></span></label>
       <small class="side-note">Changing any setting re-ranks instantly.</small>
     </div>
@@ -356,6 +392,7 @@
         <div class="stat"><div class="label">Photos</div><div class="value" id="statTotal">0</div></div>
         <div class="stat pick"><div class="label">Shortlisted</div><div class="value" id="statPicks">0</div></div>
         <div class="stat dup"><div class="label">Duplicates</div><div class="value" id="statDup">0</div></div>
+        <div class="stat"><div class="label">People covered</div><div class="value" id="statPeople">0</div></div>
         <div class="stat bad"><div class="label">Flagged</div><div class="value" id="statBad">0</div></div>
       </div>
 
@@ -371,6 +408,7 @@
           <option value="rank">Best first</option>
           <option value="name">File name</option>
         </select>
+        <button class="btn" id="personChip" type="button" hidden title="Show everyone again"></button>
         <span id="summary"></span>
         <div class="spacer"></div>
         <div class="exports">
@@ -424,12 +462,13 @@
 <div class="modal" id="help" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
   <div class="dialog">
     <h2 id="helpTitle">How to use</h2>
-    <p class="lead">Four steps. Your photos never leave this computer.</p>
+    <p class="lead">Five steps. Your photos never leave this computer.</p>
     <ol class="guide-steps">
       <li><span>1</span><div><b>Add your photos</b><small>Drop JPEGs or a folder on the page. Culling starts by itself. JPEG is fastest; RAW works but is slower.</small></div></li>
       <li><span>2</span><div><b>Set how many you want</b><small>Shot 1,000 and want 200? Type 200 in <i>Picks to mark</i>. The best 200 go to the shortlist.</small></div></li>
-      <li><span>3</span><div><b>Keep or reject</b><small>Click <b>Keep</b> or <b>Reject</b> on a photo, or press <kbd>K</kbd> / <kbd>X</kbd>. Tick several photos to decide them at once. The tool learns from your choices.</small></div></li>
-      <li><span>4</span><div><b>Export</b><small><b>Save shortlist to folder</b> or <b>ZIP</b> for the JPEGs. <b>Copy matching RAWs</b> copies the RAW files with the same names into a new folder.</small></div></li>
+      <li><span>3</span><div><b>Check the people</b><small>Open <b>People</b>. The couple and close family are suggested; correct anyone who is wrong, and the shortlist updates.</small></div></li>
+      <li><span>4</span><div><b>Keep or reject</b><small>Click <b>Keep</b> or <b>Reject</b> on a photo, or press <kbd>K</kbd> / <kbd>X</kbd>. Tick several photos to decide them at once. The tool learns from your choices.</small></div></li>
+      <li><span>5</span><div><b>Export</b><small><b>Save shortlist to folder</b> or <b>ZIP</b> for the JPEGs. <b>Copy matching RAWs</b> copies the RAW files with the same names into a new folder.</small></div></li>
     </ol>
     <details class="more">
       <summary>More help</summary>
@@ -455,7 +494,7 @@
     <label class="switch"><input type="checkbox" id="learnToggle" checked> Use learning when ranking</label>
     <h4 style="margin:18px 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.9px;color:var(--muted)">Recent cullings</h4>
     <table class="runs">
-      <thead><tr><th>When</th><th>Photos</th><th>Shortlisted</th><th>Your changes</th><th>Time</th><th>Learning</th></tr></thead>
+      <thead><tr><th>When</th><th>Version</th><th>Photos</th><th>Shortlisted</th><th>Your changes</th><th>Time</th><th>Learning</th></tr></thead>
       <tbody id="learnRuns"></tbody>
     </table>
     <input id="learnImportFile" type="file" accept=".json,application/json" hidden>
@@ -465,6 +504,27 @@
       <button class="btn" id="learnExport" type="button">Export</button>
       <button class="btn primary" id="learnClose" type="button">Close</button>
     </div>
+  </div>
+</div>
+
+<!-- People -->
+<div class="modal" id="peopleModal" role="dialog" aria-modal="true" aria-labelledby="peopleTitle">
+  <div class="dialog wide" style="max-width:980px">
+    <h2 id="peopleTitle">People in this shoot</h2>
+    <p class="lead" id="peopleLead"></p>
+    <div class="people" id="peopleList"></div>
+    <p class="side-note">Click a face to see that person's photos. Use Ignore for staff or strangers. Face prints stay in this browser; "Forget saved previews" deletes them.</p>
+    <div class="foot"><button class="btn primary" id="peopleClose" type="button">Done</button></div>
+  </div>
+</div>
+
+<!-- Version log -->
+<div class="modal" id="versionModal" role="dialog" aria-modal="true" aria-labelledby="versionTitle">
+  <div class="dialog">
+    <h2 id="versionTitle">Version log</h2>
+    <p class="lead">What improved in each version.</p>
+    <div class="versions" id="versionList"></div>
+    <div class="foot"><button class="btn primary" id="versionClose" type="button">Close</button></div>
   </div>
 </div>
 
@@ -494,7 +554,9 @@
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-<script src="raw.js"></script>
-<script type="module" src="app.js"></script>
+<script src="versions.js?v=3.0.0"></script>
+<script src="raw.js?v=3.0.0"></script>
+<script src="people.js?v=3.0.0"></script>
+<script type="module" src="app.js?v=3.0.0"></script>
 </body>
 </html>

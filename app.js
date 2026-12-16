@@ -1,20 +1,21 @@
-// KUMARSPHOTO Culling Studio: photo culling in the browser. Mirrors rank.py: sharpness, exposure,
-// closed eyes, duplicate grouping (DCT perceptual hash), then tiers: picks, duplicates, flagged.
+// KUMARSPHOTO Culling Studio: photo culling in the browser.
 //
-// Speed: each photo is read once, by several background workers at the same time (worker.js). The
-// measurements and a small thumbnail are saved in this browser (IndexedDB), so adding the same photos
-// again is instant, and changing a setting re-ranks from the saved measurements without reading again.
+// Reading (worker.js, vision.js): each photo is read once, by several background workers at the same time.
+// They measure focus, exposure, a duplicate hash and every face. The measurements and a small thumbnail are
+// saved in this browser (IndexedDB), so adding the same photos again is instant, and changing a setting
+// re-ranks from the saved measurements without reading again.
+//
+// People (people.js): faces are grouped into persons, the couple and close family are suggested, and the
+// shortlist is chosen so that every person and every group is covered.
 //
 // Learning: every manual keep or reject is logged with the photo's measurements. Once there are enough
-// of both, a small model trained on those decisions is blended into the score, so photos like the ones
-// the photographer kept rank higher next time, and photos like the rejected ones rank lower.
-// Every culling run is logged too. Everything stays in this browser; photos are never uploaded.
-import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
-
+// of both, a small model trained on those decisions is blended into the score.
+// Everything stays in this browser; photos and face prints are never uploaded.
 const { RAW_EXT, ANY_RAW_EXT, rawPreviews, stemOf, matchRaw } = self.KumarsRaw; // from raw.js
+const { groupPeople, guessRoles, chooseShortlist, differentPeople } = self.KumarsPeople; // from people.js
+const VERSIONS = self.KUMARS_VERSIONS; // from versions.js
+const VERSION = VERSIONS[0].v;
 
-const LEFT_EYE = [159, 145, 33, 133];   // upper lid, lower lid, outer corner, inner corner
-const RIGHT_EYE = [386, 374, 263, 362];
 const TIER_NAMES = ["Pick", "Duplicate", "Flagged"];
 const DECISION_KEY = "kumars-culling-decisions-v1";
 const GUIDE_KEY = "kumars-culling-guide-seen-v1";
@@ -26,8 +27,13 @@ const STORE_PHOTOS = "photos";      // saved measurements and thumbnails, keyed 
 const STORE_LEARN = "learning";     // one entry per manual decision
 const STORE_RUNS = "runs";          // one entry per culling run
 const STORE_SETTINGS = "settings";  // remembered RAW folders
-const CACHE_VERSION = "v1";         // change when the measurements change, so old saved results are not reused
-const FEATURE_VERSION = 1;          // change when the learning features change, so old entries are not mixed in
+const CACHE_VERSION = "v2";         // change when the measurements change, so old saved results are not reused
+const FEATURE_VERSION = 2;          // change when the learning features change, so old entries are not mixed in
+const V1_FEATURES = 10;             // version 1 entries had only the first 10 features; they are still used
+const NEW_FEATURE_DEFAULTS = [0.7, 0, 0.3, 0.3]; // neutral values for the features they lack
+const FOCUS_LIMIT = { relaxed: 2.7, balanced: 2.2, strict: 1.95 }; // blur radius in px on a 2400 px photo
+const ROLE_NAMES = { couple: "Couple", family: "Family", guest: "Guest", hide: "Ignore" };
+const PEOPLE_DAYS = 30;             // how long face prints of corrected people are remembered
 const LEARN_MIN = 20;               // decisions needed (with at least 5 keeps and 5 rejects) before learning counts
 const WORKER_COUNT = Math.max(2, Math.min(8, (navigator.hardwareConcurrency || 4) - 2));
 
@@ -59,11 +65,17 @@ const els = {
   rawModal: $("rawModal"), rawIntro: $("rawIntro"), rawSrcName: $("rawSrcName"), rawSrcPick: $("rawSrcPick"),
   rawSrcAllow: $("rawSrcAllow"), rawDstRow: $("rawDstRow"), rawDstName: $("rawDstName"),
   rawDstPick: $("rawDstPick"), rawDstAllow: $("rawDstAllow"), rawGo: $("rawGo"), rawClose: $("rawClose"),
+  mode: $("mode"), focus: $("focus"), statPeople: $("statPeople"), personChip: $("personChip"),
+  peopleOpen: $("peopleOpen"), peopleModal: $("peopleModal"), peopleLead: $("peopleLead"), peopleList: $("peopleList"), peopleClose: $("peopleClose"),
+  versionOpen: $("versionOpen"), versionModal: $("versionModal"), versionList: $("versionList"), versionClose: $("versionClose"),
   sessionSave: $("sessionSave"), sessionOpen: $("sessionOpen"), sessionFile: $("sessionFile"), sessionNote: $("sessionNote"),
 };
 
-let landmarker = null;
-let landmarkerError = null;
+let modelFiles = null;    // face models, downloaded once per visit and shared by the workers
+let persons = [];         // people found in this shoot: {id, faces, photos, role, crop, prominent, sharp}
+let peopleLog = { roles: [], links: [] }; // the photographer's corrections: {emb, role, t} and {a, b, t}
+let personFilter = null;  // show only photos of this person, or null
+let mergeFrom = null;     // first person chosen for "Same person as..."
 let lastItems = [];       // every photo read in the last run, with its measurements (input to ranking)
 let lastRows = [];        // every photo, ranked
 let visible = [];         // photos shown in the grid right now
@@ -119,6 +131,10 @@ function dbDo(storeName, mode, fn) {
     });
   });
 }
+// Results measured by an older version are not used any more: free their space.
+dbReady.then((db) => {
+  if (db) dbDo(STORE_PHOTOS, "readwrite", (s) => { s.delete(IDBKeyRange.upperBound(`${CACHE_VERSION}|`, true)); });
+});
 const cacheKey = (f) => `${CACHE_VERSION}|${fileKey(f)}`;
 async function cacheGetMany(keys) {
   const out = new Array(keys.length).fill(null);
@@ -134,6 +150,8 @@ const getAll = (store) => dbDo(store, "readonly", (s) => s.getAll()).then((r) =>
 
 // ---------- Decisions and shortlist ----------
 // A photo is shortlisted if the photographer kept it, or if it is an automatic pick and not rejected.
+// A good photo that did not fit in the number of picks is "Good", not "Pick".
+const resultName = (r) => (r.tier === 0 && !r.pick ? "Good" : TIER_NAMES[r.tier]);
 const isShortlisted = (r) => r.decision === "keep" || (r.decision !== "reject" && r.pick);
 const fileKey = (f) => `${f.name}|${f.size}|${f.lastModified}`;
 const isRaw = (file) => RAW_EXT.test(file.name);
@@ -205,8 +223,24 @@ function trainModel(examples) {
     b -= 0.5 * gb / n;
   }
   const model = { w, b };
-  const correct = examples.filter((e) => (predict(model, e.x) >= 0.5) === (e.y === 1)).length;
-  return { ...model, accuracy: correct / n };
+  return model;
+}
+
+// Honest accuracy: train on four fifths of the decisions, test on the fifth that was left out, five times.
+// Keeps and rejects count equally, so always answering "keep" scores only 50%.
+function testedAccuracy(examples) {
+  const hit = [0, 0], all = [0, 0];
+  for (let k = 0; k < 5; k++) {
+    const train = examples.filter((_, i) => i % 5 !== k);
+    if (!train.some((e) => e.y) || train.every((e) => e.y)) continue;
+    const m = trainModel(train);
+    examples.forEach((e, i) => {
+      if (i % 5 !== k) return;
+      all[e.y]++;
+      if ((predict(m, e.x) >= 0.5) === (e.y === 1)) hit[e.y]++;
+    });
+  }
+  return all[0] && all[1] ? (hit[0] / all[0] + hit[1] / all[1]) / 2 : 0;
 }
 
 const learningEnabled = () => { try { return localStorage.getItem(LEARN_ON_KEY) !== "0"; } catch (e) { return true; } };
@@ -215,7 +249,11 @@ const learningEnabled = () => { try { return localStorage.getItem(LEARN_ON_KEY) 
 async function refreshLearning() {
   const entries = await getAll(STORE_LEARN);
   const latest = new Map();
-  for (const e of entries) if (e.fv === FEATURE_VERSION && Array.isArray(e.features)) latest.set(e.key, e);
+  for (const e of entries) {
+    if (!Array.isArray(e.features)) continue;
+    if (e.fv === FEATURE_VERSION) latest.set(e.key, e);
+    else if (e.fv === 1 && e.features.length === V1_FEATURES) latest.set(e.key, { ...e, features: [...e.features, ...NEW_FEATURE_DEFAULTS] });
+  }
   const examples = [...latest.values()]
     .filter((e) => e.decision === "keep" || e.decision === "reject")
     .map((e) => ({ x: e.features, y: e.decision === "keep" ? 1 : 0 }));
@@ -224,10 +262,13 @@ async function refreshLearning() {
   learn = { entries: entries.length, n: examples.length, keeps, rejects: examples.length - keeps,
     enabled, active: false, weight: 0, accuracy: null, model: null };
   if (examples.length >= LEARN_MIN && keeps >= 5 && learn.rejects >= 5) {
-    learn.model = trainModel(examples.slice(-5000));
-    learn.accuracy = learn.model.accuracy;
-    learn.active = enabled;
-    learn.weight = enabled ? Math.min(0.5, examples.length / 200) : 0; // grows with data, never more than half
+    const recent = examples.slice(-3000);
+    learn.model = trainModel(recent);
+    learn.accuracy = testedAccuracy(recent);
+    // Grows with the number of decisions, never more than half, and only when it predicts better than chance.
+    const trust = Math.max(0, Math.min(1, (learn.accuracy - 0.5) / 0.25));
+    learn.weight = enabled ? Math.min(0.5, examples.length / 200) * trust : 0;
+    learn.active = learn.weight > 0.01;
   }
   return learn;
 }
@@ -287,37 +328,27 @@ els.dropzone.addEventListener("drop", (e) => {
 els.eye.addEventListener("input", () => (els.eyeVal.textContent = Number(els.eye.value).toFixed(2)));
 
 els.clearCache.addEventListener("click", async () => {
-  if (!confirm("Remove the saved previews and measurements of all photos from this browser? " +
+  if (!confirm("Remove the saved previews, measurements, face prints and people corrections of all photos from this browser? " +
     "Your photos and your learning history are not touched. Photos are read again the next time you add them.")) return;
   await dbDo(STORE_PHOTOS, "readwrite", (s) => s.clear());
+  peopleLog = { roles: [], links: [] };
+  await settingPut("people", peopleLog);
   setProgress(0, 1, "Saved previews removed from this browser.");
 });
 
-// ---------- MediaPipe face model ----------
-async function getLandmarker() {
-  if (landmarker || landmarkerError) return landmarker;
-  try {
-    const fileset = await FilesetResolver.forVisionTasks(
-      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
-    );
-    landmarker = await FaceLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: "models/face_landmarker.task" },
-      runningMode: "IMAGE",
-      numFaces: 10,
-      minFaceDetectionConfidence: 0.5,
-    });
-  } catch (err) {
-    landmarkerError = err;
-    els.warn.textContent = "Closed-eye check unavailable (" + err.message + "). Other checks still run.";
-  }
-  return landmarker;
-}
-
-function eyeOpenness(landmarks, eye) {
-  const [upper, lower, outer, inner] = eye.map((i) => landmarks[i]);
-  const gap = Math.hypot(upper.x - lower.x, upper.y - lower.y);
-  const width = Math.hypot(outer.x - inner.x, outer.y - inner.y) + 1e-9;
-  return gap / width;
+// ---------- Face models ----------
+async function getModelFiles(total) {
+  if (modelFiles) return modelFiles;
+  setProgress(0, total, "Loading the face models (about 43 MB, first time only; needs internet)...");
+  const get = async (name) => {
+    const r = await fetch(`models/${name}`);
+    if (!r.ok) throw new Error(`${name}: ${r.status}`);
+    return r.arrayBuffer();
+  };
+  const [yunet, sface, eyes] = await Promise.all([get("face_detection_yunet_2023mar.onnx"),
+    get("face_recognition_sface_2021dec.onnx"), get("face_landmarker.task")]);
+  modelFiles = { yunet, sface, eyes };
+  return modelFiles;
 }
 
 // ---------- Reading photos ----------
@@ -343,34 +374,55 @@ function makeItem(file, meta) {
   return {
     file, key: fileKey(file), name: file.name, thumbUrl, hasFile: file instanceof Blob,
     sharpness: meta.sharpness, clipped: meta.clipped, hash: meta.hash,
-    eyeOpen: meta.eyeOpen || [], eyesDone: !!meta.eyesDone,
+    faces: meta.faces || [], sceneBlur: meta.sceneBlur ?? null, side: meta.side || 0,
+    facesDone: !!meta.facesDone, eyesDone: !!meta.eyesDone,
   };
 }
 
-// Read every photo once: saved results are reused; the rest are decoded by several workers at the same time,
-// and the face model checks eyes on the main thread as each photo arrives. Returns items in file order.
-async function ingest(files, opts) {
+// Read every photo once: saved results are reused; the rest are read by several workers at the same time.
+// Returns items in file order.
+async function ingest(files) {
   skippedNames = [];
   if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined") {
     throw new Error("this browser cannot read photos in the background. Use a current Chrome, Edge or Safari");
   }
-  let lm = null;
-  if (opts.checks.eyes) {
-    if (!landmarker) setProgress(0, files.length, "Loading the face-detection model (first run only; needs internet)...");
-    lm = await getLandmarker();
-  }
-
   setProgress(0, files.length, "Checking for photos already read in this browser...");
   const saved = await cacheGetMany(files.map(cacheKey));
   const items = new Array(files.length).fill(null);
   const todo = [];
   files.forEach((f, i) => {
     const meta = saved[i];
-    if (meta && meta.thumb && (!lm || meta.eyesDone)) items[i] = makeItem(f, meta);
+    if (meta && meta.thumb && meta.facesDone) items[i] = makeItem(f, meta);
     else todo.push(i);
   });
   const fromSaved = files.length - todo.length;
   if (!todo.length) return items;
+
+  let shared = null;
+  try {
+    shared = await getModelFiles(files.length);
+  } catch (err) {
+    els.warn.textContent = `The face models could not be loaded (${err.message}). People, eyes and face focus are not checked this time. ` +
+      "Check the internet connection, then press Run again.";
+  }
+  // Each worker holds its own copy of the models, so use fewer on computers with little memory.
+  const limit = shared ? ((navigator.deviceMemory || 8) < 8 ? 3 : 6) : WORKER_COUNT;
+  const workers = Array.from({ length: Math.min(WORKER_COUNT, limit, todo.length) }, () => new Worker(`worker.js?v=${VERSION}`));
+  setProgress(fromSaved, files.length, "Starting the face check...");
+  const ready = await Promise.all(workers.map((w) => new Promise((resolve) => {
+    w.onmessage = (e) => resolve(e.data);
+    w.onerror = (e) => { e.preventDefault(); resolve({ error: e.message || "worker failed" }); };
+    w.postMessage({ type: "init", files: shared });
+  })));
+  const failed = ready.find((r) => r.error);
+  const noEyes = ready.find((r) => r.eyesError);
+  if (failed) {
+    console.warn("Face models:", failed.error);
+    els.warn.textContent = `The face check could not start (${failed.error}). People, eyes and face focus may be missing for some photos.`;
+  } else if (noEyes) {
+    console.warn("Eye model:", noEyes.eyesError);
+    els.warn.textContent = "The closed-eye check could not start. The other checks still run.";
+  }
 
   const t0 = performance.now();
   let done = 0;
@@ -385,11 +437,7 @@ async function ingest(files, opts) {
   report("");
 
   await new Promise((resolve) => {
-    const workers = Array.from({ length: Math.min(WORKER_COUNT, todo.length) }, () => new Worker("worker.js"));
-    const idle = [...workers];
     let next = 0;
-    let waitingForEyes = 0;
-    let chain = Promise.resolve();
     const finishOne = (name) => {
       done++;
       report(name);
@@ -398,64 +446,89 @@ async function ingest(files, opts) {
         resolve();
       }
     };
-    // Hand photos to idle workers, but not too far ahead of the face model, to limit memory.
-    const pump = () => {
-      while (idle.length && next < todo.length && waitingForEyes < WORKER_COUNT * 2) {
-        const w = idle.pop();
-        const i = todo[next++];
-        w.currentId = i;
-        w.postMessage({ id: i, file: files[i], wantBitmap: !!lm });
-      }
+    const give = (w) => {
+      if (next >= todo.length) return;
+      w.currentId = todo[next++];
+      w.postMessage({ id: w.currentId, file: files[w.currentId] });
     };
     workers.forEach((w) => {
-      w.onmessage = (e) => {
+      w.onmessage = async (e) => {
         const r = e.data;
         const f = files[r.id];
-        idle.push(w);
-        if (!r.ok) {
+        give(w);
+        if (r.ok) {
+          items[r.id] = makeItem(f, r.meta);
+          await cachePut(cacheKey(f), r.meta);
+        } else {
           skippedNames.push(f.name);
           console.warn("Skipping unreadable file:", f.name, r.error);
-          finishOne(f.name);
-          pump();
-          return;
         }
-        waitingForEyes++;
-        chain = chain.then(async () => {
-          let eyeOpen = [];
-          if (lm && r.bitmap) {
-            try {
-              const res = lm.detect(r.bitmap);
-              eyeOpen = (res.faceLandmarks || []).map((face) =>
-                Math.min(eyeOpenness(face, LEFT_EYE), eyeOpenness(face, RIGHT_EYE)));
-            } catch (err) {
-              console.warn("Face check failed:", f.name, err);
-            }
-          }
-          if (r.bitmap) r.bitmap.close();
-          const meta = { sharpness: r.sharpness, clipped: r.clipped, hash: r.hash, eyeOpen, eyesDone: !!lm, thumb: r.thumb };
-          await cachePut(cacheKey(f), meta);
-          items[r.id] = makeItem(f, meta);
-          waitingForEyes--;
-          finishOne(f.name);
-          pump();
-        });
-        pump();
+        finishOne(f.name);
       };
       w.onerror = (e) => {
         e.preventDefault();
         const f = files[w.currentId];
         skippedNames.push(f ? f.name : "a photo");
-        idle.push(w);
+        give(w);
         finishOne(f ? f.name : "");
-        pump();
       };
+      give(w);
     });
-    pump();
   });
   return items;
 }
 
-// ---------- Ranking (same rules as rank.py, plus learning) ----------
+// ---------- People ----------
+// Faces that count in a photo: at least half as large as the largest one. The rest are background.
+function mainFaces(x) {
+  const max = x.faces.reduce((m, f) => Math.max(m, f.px), 0);
+  return x.faces.filter((f) => f.px >= 0.5 * max && f.px >= 30);
+}
+const eyesClosed = (f, limit) => !!f.eyes && Math.max(f.eyes[0], f.eyes[1]) < limit; // both eyes
+
+// Who is in which photo. Runs once per shoot and after a "same person" correction, not on every re-rank.
+function findPeople(items) {
+  const faces = [], owner = [];
+  items.forEach((x, photo) => {
+    const max = x.faces.reduce((m, f) => Math.max(m, f.px), 0);
+    x.faces.forEach((f) => {
+      f.person = -1;
+      if (!f.emb) return;
+      const soft = f.blur === null ? 2 : f.blur;
+      faces.push({ photo, emb: f.emb, good: soft < 2.6 && f.px >= 0.35 * max, quality: Math.min(f.px, 150) / soft });
+      owner.push(f);
+    });
+  });
+  const { who, people } = groupPeople(faces, peopleLog.links.map((l) => [l.a, l.b]));
+  owner.forEach((f, i) => { f.person = who[i]; });
+  persons = people.map((p, id) => ({ id, unit: p.unit, photos: 0, role: "guest", fixed: null, crop: null, best: -1 }));
+  items.forEach((x) => x.faces.forEach((f) => {
+    if (f.person < 0) return;
+    const p = persons[f.person];
+    p.photos++;
+    const q = Math.min(f.px, 200) / (f.blur || 2);
+    if (f.crop && q > p.best) { p.best = q; p.crop = f.crop; }
+  }));
+  // Corrections made earlier (also in another folder of the same event) are applied again.
+  for (const r of peopleLog.roles) {
+    let hit = null, hs = 0.5;
+    for (const p of persons) {
+      let s = 0;
+      for (let k = 0; k < 128; k++) s += p.unit[k] * r.emb[k];
+      if (s > hs) { hs = s; hit = p; }
+    }
+    if (hit) hit.fixed = r.role;
+  }
+}
+
+async function loadPeopleLog() {
+  const saved = (await settingGet("people")) || { roles: [], links: [] };
+  const since = Date.now() - PEOPLE_DAYS * 864e5;
+  peopleLog = { roles: saved.roles.filter((r) => r.t > since), links: saved.links.filter((l) => l.t > since) };
+  if (peopleLog.roles.length !== saved.roles.length || peopleLog.links.length !== saved.links.length) settingPut("people", peopleLog);
+}
+
+// ---------- Ranking ----------
 function percentileRank(values) {
   const n = values.length;
   const order = [...values.keys()].sort((a, b) => values[a] - values[b] || a - b);
@@ -471,8 +544,9 @@ function popcount32(x) {
   return Math.imul(x, 0x01010101) >>> 24;
 }
 
-// Group photos whose 64-bit hashes differ by at most maxDistance bits.
-function groupDuplicates(hashes, maxDistance) {
+// Group photos whose 64-bit hashes differ by at most maxDistance bits, unless they show different people
+// (stage photos have the same framing with new guests each time).
+function groupDuplicates(hashes, maxDistance, different) {
   const n = hashes.length;
   const parent = Array.from({ length: n }, (_, i) => i);
   const find = (x) => {
@@ -486,7 +560,7 @@ function groupDuplicates(hashes, maxDistance) {
     const [alo, ahi] = hashes[i];
     for (let j = i + 1; j < n; j++) {
       const d = popcount32(alo ^ hashes[j][0]) + popcount32(ahi ^ hashes[j][1]);
-      if (d <= maxDistance) {
+      if (d <= maxDistance && !different(i, j)) {
         const ra = find(i), rb = find(j);
         if (ra !== rb) parent[rb] = ra;
       }
@@ -500,39 +574,64 @@ function rankItems(items, opts, learnState) {
   const checks = opts.checks;
   const sharp = items.map((x) => x.sharpness);
   const clip = items.map((x) => x.clipped);
-  const closedOf = items.map((x) => (checks.eyes ? x.eyeOpen.filter((o) => o < opts.eye).length : 0));
+  const main = items.map(mainFaces);
+  const closedOf = items.map((_, i) => (checks.eyes ? main[i].filter((f) => eyesClosed(f, opts.eye)).length : 0));
+  const eyesKnown = main.map((fs) => fs.filter((f) => f.eyes).length);
+  // Blur radius of the subject: one sharp face is enough in small groups (shallow focus is a choice), two
+  // from five faces up, and so on. Without faces, the sharpest parts of the scene count. Soft faces beside
+  // a sharp one lower the score but do not flag the photo.
+  const blurOf = items.map((x, i) => {
+    const b = main[i].map((f) => f.blur).filter((v) => v !== null).sort((p, q) => p - q);
+    if (!b.length) return x.sceneBlur === null ? null : Math.max(0, x.sceneBlur - 0.2);
+    return b[Math.floor((b.length - 1) / 4)];
+  });
+  // If a whole shoot is softer than usual (small previews, soft lens), judge against its own sharp quarter.
+  const known = blurOf.filter((b) => b !== null).sort((a, b) => a - b);
+  const limit = Math.max(FOCUS_LIMIT[opts.focus] || FOCUS_LIMIT.balanced, known.length >= 20 ? 1.3 * known[Math.floor(known.length / 4)] : 0);
   const pSharp = percentileRank(sharp);
   const pClip = percentileRank(clip.map((c) => -c));
-  const ruleScore = items.map((_, i) => 0.7 * pSharp[i] + 0.3 * pClip[i]);
+  const oldScore = items.map((_, i) => 0.7 * pSharp[i] + 0.3 * pClip[i]); // kept as a learning feature
+  const sharpShare = main.map((fs) => {
+    const b = fs.filter((f) => f.blur !== null);
+    return b.length ? b.filter((f) => f.blur <= limit).length / b.length : 1;
+  });
+  const focusScore = blurOf.map((b, i) => (b === null ? 0.4
+    : (0.6 + 0.4 * sharpShare[i]) * Math.max(0, Math.min(1, (limit + 0.3 - b) / (limit + 0.3 - 1.2)))));
+  const eyeScore = items.map((_, i) => (eyesKnown[i] ? 1 - closedOf[i] / eyesKnown[i] : 0.8));
+  const ruleScore = items.map((_, i) => 0.5 * focusScore[i] + 0.2 * eyeScore[i] + 0.15 * (1 - Math.min(1, clip[i] * 4)) + 0.15 * pSharp[i]);
 
   const sorted = [...sharp].sort((a, b) => a - b);
   const median = n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
 
+  const prints = main.map((fs) => fs.filter((f) => f.emb && f.px >= 60 && f.blur !== null && f.blur < 2.4).map((f) => f.emb));
   const groups = checks.dups
-    ? groupDuplicates(items.map((x) => x.hash), opts.dup)
+    ? groupDuplicates(items.map((x) => x.hash), opts.dup, (i, j) => differentPeople(prints[i], prints[j]))
     : items.map((_, i) => i);
   const groupSize = new Map();
   groups.forEach((g) => groupSize.set(g, (groupSize.get(g) || 0) + 1));
 
-  // Learning features: measured relative to this shoot, so they carry over between shoots.
+  // Learning features: measured relative to this shoot, so they carry over between shoots. The first
+  // V1_FEATURES are the same as in version 1 of the log; add new ones only at the end.
   const features = items.map((x, i) => {
-    const faces = x.eyeOpen.length;
-    const minOpen = faces ? Math.min(...x.eyeOpen) : 0.35;
+    const eyed = main[i].filter((f) => f.eyes);
+    const faces = main[i].length;
+    const minOpen = eyed.length ? Math.min(...eyed.map((f) => Math.max(...f.eyes))) : 0.35;
     const ratio = Math.max(-3, Math.min(3, Math.log((sharp[i] + 1) / (median + 1))));
     return [
       pSharp[i], pClip[i], Math.min(1, clip[i] * 5), ratio / 3,
       Math.min(faces, 5) / 5, faces ? closedOf[i] / faces : 0, Math.min(1, minOpen / 0.35), faces ? 1 : 0,
-      Math.min(1, Math.log2(groupSize.get(groups[i])) / 4), ruleScore[i],
+      Math.min(1, Math.log2(groupSize.get(groups[i])) / 4), oldScore[i],
+      focusScore[i], Math.min(1, Math.max(0, faces - 2) / 10), Math.min(1, faces ? Math.max(...main[i].map((f) => f.w)) * 3 : 0),
+      eyesKnown[i] ? closedOf[i] / eyesKnown[i] : 0.3,
     ];
   });
   const w = learnState && learnState.active ? learnState.weight : 0;
   const learned = w ? features.map((f) => predict(learnState.model, f)) : null;
   const score = items.map((_, i) => (w ? (1 - w) * ruleScore[i] + w * learned[i] : ruleScore[i]));
 
-  const flagged = items.map((x, i) =>
-    (checks.sharp && sharp[i] < 0.3 * median) ||
-    (checks.expo && clip[i] > 0.2) ||
-    (checks.eyes && closedOf[i] > 0));
+  const blurry = blurOf.map((b, i) => checks.sharp && (b === null ? sharp[i] < 0.3 * median : b > limit));
+  const allClosed = items.map((_, i) => checks.eyes && eyesKnown[i] > 0 && eyesKnown[i] === main[i].length && closedOf[i] === eyesKnown[i]);
+  const flagged = items.map((_, i) => blurry[i] || (checks.expo && clip[i] > 0.2) || allClosed[i]);
 
   // Tier: 0 = pick (best good photo in its group), 1 = duplicate, 2 = flagged.
   const tier = new Array(n).fill(2);
@@ -551,40 +650,60 @@ function rankItems(items, opts, learnState) {
 
   const rows = items.map((x, i) => {
     const reasons = [];
-    const faces = x.eyeOpen.length;
+    const faces = x.faces.length;
     if (tier[i] === 2) {
-      if (checks.sharp && sharp[i] < 0.3 * median) reasons.push("Blurry: far softer than the rest of the shoot");
+      if (blurry[i]) reasons.push(main[i].length && main[i].some((f) => f.blur !== null) ? "Blurry: the faces are not sharp" : "Blurry: no part of the photo is sharp");
       if (checks.expo && clip[i] > 0.2) reasons.push("Exposure: large blown or crushed areas");
-      if (checks.eyes && closedOf[i] > 0) reasons.push(`Closed eyes on ${closedOf[i]} of ${faces} face(s)`);
+      if (allClosed[i]) reasons.push(eyesKnown[i] === 1 ? "Eyes closed" : `Eyes closed on all ${eyesKnown[i]} main faces`);
     } else if (tier[i] === 1) {
       reasons.push("Near-duplicate of a stronger frame");
     } else {
       const size = byGroup.get(groups[i]).length;
       reasons.push(size > 1 ? `Best of ${size} similar frames` : "Unique frame, sharp and well exposed");
     }
+    if (tier[i] !== 2 && closedOf[i] > 0) reasons.push(`Eyes closed on ${closedOf[i]} of ${eyesKnown[i]}`);
     if (learned && learned[i] >= 0.75) reasons.push("Learning: like photos you kept before");
     if (learned && learned[i] <= 0.25) reasons.push("Learning: like photos you rejected before");
     return {
       file: x.name, fileObj: x.file, hasFile: x.hasFile, key: x.key, url: x.thumbUrl,
       tier: tier[i], group: groups[i], score: score[i], learned: learned ? learned[i] : null,
-      sharpness: x.sharpness, clipped: x.clipped, faces, closed: closedOf[i], flagged: flagged[i],
+      sharpness: x.sharpness, clipped: x.clipped, faces, closed: closedOf[i], flagged: flagged[i], blur: blurOf[i],
+      people: main[i].filter((f) => f.person >= 0).map((f) => ({ id: f.person, size: f.px / Math.max(...main[i].map((g) => g.px)),
+        ok: !(f.blur !== null && f.blur > limit) && !eyesClosed(f, opts.eye) })),
+      allPeople: x.faces.filter((f) => f.person >= 0).map((f) => f.person), weight: 1 / groupSize.get(groups[i]),
       features: features[i], reasons,
       decision: null,   // "keep", "reject", or null for automatic
       pick: false, rank: 0,
     };
   });
-  rows.sort((a, b) => a.tier - b.tier || b.score - a.score);
+  // Roles: the photographer's corrections first, suggestions for everyone else.
+  const fixed = new Map(persons.filter((p) => p.fixed).map((p) => [p.id, p.fixed]));
+  const roles = guessRoles(rows, persons.length, fixed);
+  persons.forEach((p) => { p.role = roles[p.id]; });
+
+  const best = rows.filter((r) => r.tier === 0).sort((a, b) => b.score - a.score);
+  if (opts.mode === "quality") {
+    best.slice(0, opts.top).forEach((r) => { r.pick = true; });
+  } else {
+    for (const { i, why } of chooseShortlist(best, roles, opts.top)) {
+      const r = best[i];
+      r.pick = true;
+      const inPhoto = new Set(r.people.map((p) => roles[p.id]));
+      if (why.first === "guest") r.reasons.unshift("First good photo of a guest");
+      else if (why.group) r.reasons.unshift(`A group of ${why.n} not shown before`);
+      if (inPhoto.has("couple")) r.reasons.unshift("Couple");
+      else if (inPhoto.has("family")) r.reasons.unshift("Close family");
+    }
+  }
+  rows.sort((a, b) => b.pick - a.pick || a.tier - b.tier || b.score - a.score);
 
   const rankOf = new Map();
-  let picks = 0;
   rows.forEach((r, idx) => {
     r.rank = idx + 1;
-    r.pick = r.tier === 0 && picks < opts.top;
-    if (r.pick) picks++;
     if (r.tier === 0) rankOf.set(r.group, r.rank);
   });
   rows.forEach((r) => {
-    if (r.tier === 1 && rankOf.has(r.group)) r.reasons[0] = `Near-duplicate of pick #${rankOf.get(r.group)}`;
+    if (r.tier === 1 && rankOf.has(r.group)) r.reasons[0] = `Near-duplicate of #${rankOf.get(r.group)}`;
   });
   return rows;
 }
@@ -605,12 +724,6 @@ function rerank() {
     const r = lastRows.find((x) => x.key === keepPreview);
     if (r) { previewRow = r; renderPreview(); }
   }
-  const missingEyes = opts.checks.eyes ? lastItems.filter((x) => !x.eyesDone).length : 0;
-  if (missingEyes) {
-    els.warn.textContent = `The eye check has not run on ${missingEyes} photo(s). Press Run again to run it; ` +
-      "photos already read are not read again.";
-    els.warn.classList.remove("err");
-  }
 }
 
 let rerankTimer = null;
@@ -628,7 +741,7 @@ function scheduleRerank() {
 }
 els.target.addEventListener("input", scheduleRerank);
 els.eye.addEventListener("input", scheduleRerank);
-[els.dup, els.ckSharp, els.ckExpo, els.ckEyes, els.ckDups].forEach((el) => el.addEventListener("change", scheduleRerank));
+[els.mode, els.focus, els.dup, els.ckSharp, els.ckExpo, els.ckEyes, els.ckDups].forEach((el) => el.addEventListener("change", scheduleRerank));
 
 // ---------- Views ----------
 function clearObjectUrls() {
@@ -637,6 +750,7 @@ function clearObjectUrls() {
 }
 
 function matchesFilter(r, f) {
+  if (personFilter !== null && !r.allPeople.includes(personFilter)) return false;
   switch (f) {
     case "short": return isShortlisted(r);
     case "dup": return r.tier === 1;
@@ -657,6 +771,11 @@ function updateStats(rows) {
   els.statTotal.textContent = rows.length;
   els.statPicks.textContent = short;
   els.statDup.textContent = dup;
+  const cover = peopleCoverage(rows);
+  els.statPeople.textContent = cover.total ? `${cover.covered} / ${cover.total}` : "0";
+  els.statPeople.parentElement.title = cover.missing
+    ? `${cover.covered} of ${cover.total} people are in the shortlist. ${cover.noGood} of the others have no sharp photo with open eyes.`
+    : "Everyone found in this shoot is in the shortlist.";
   els.statBad.textContent = bad;
   els.nAll.textContent = rows.length;
   els.nShort.textContent = short;
@@ -682,6 +801,19 @@ function updateStats(rows) {
   els.sessionSave.disabled = rows.length === 0;
   els.dlNames.disabled = short === 0;
   els.dlCsv.disabled = rows.length === 0;
+}
+
+// People who count: in the main part of at least one photo, and not set to Ignore. Who is in the shortlist?
+function peopleCoverage(rows) {
+  const main = new Set(), good = new Set(), covered = new Set();
+  rows.forEach((r) => r.people.forEach((p) => {
+    if (persons[p.id].role === "hide") return;
+    main.add(p.id);
+    if (p.ok && r.tier !== 2) good.add(p.id);
+    if (isShortlisted(r)) covered.add(p.id);
+  }));
+  const missing = [...main].filter((id) => !covered.has(id));
+  return { total: main.size, covered: covered.size, missing: missing.length, noGood: missing.filter((id) => !good.has(id)).length, main, ids: covered };
 }
 
 function computeVisible() {
@@ -719,8 +851,8 @@ function makeCard(r, idx) {
   const top = document.createElement("div");
   top.className = "top";
   const badge = document.createElement("span");
-  badge.className = "badge " + (r.decision ? "bo" : `b${r.tier}`);
-  badge.textContent = r.decision === "keep" ? "Kept" : r.decision === "reject" ? "Rejected" : TIER_NAMES[r.tier];
+  badge.className = "badge " + (r.decision || (r.tier === 0 && !r.pick) ? "bo" : `b${r.tier}`);
+  badge.textContent = r.decision === "keep" ? "Kept" : r.decision === "reject" ? "Rejected" : resultName(r);
   const rank = document.createElement("span");
   rank.className = "rank";
   rank.textContent = `#${r.rank}`;
@@ -865,15 +997,18 @@ function renderPreview() {
   fullImageUrl(r).then((url) => { if (url && previewRow === r) els.modalImg.src = url; });
   els.modalName.textContent = r.file;
   const items = [
-    ["Result", `${TIER_NAMES[r.tier]} · #${r.rank}`],
+    ["Result", `${resultName(r)} · #${r.rank}`],
     ["Shortlist", isShortlisted(r) ? "Yes" : "No"],
     ["Your decision", r.decision === "keep" ? "Kept" : r.decision === "reject" ? "Rejected" : "Automatic"],
     ["Score", r.score.toFixed(2)],
-    ["Sharpness", r.sharpness.toFixed(1)],
+    ["Blur", r.blur === null ? "Not measurable" : `${r.blur.toFixed(1)} px`],
     ["Blown/crushed", (r.clipped * 100).toFixed(1) + "%"],
     ["Faces", String(r.faces)],
     ["Closed eyes", String(r.closed)],
   ];
+  const named = r.people.map((p) => ROLE_NAMES[persons[p.id].role]);
+  const tally = Object.values(ROLE_NAMES).map((n) => [n, named.filter((x) => x === n).length]).filter(([, c]) => c);
+  if (tally.length) items.splice(3, 0, ["People", tally.map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(", ")]);
   if (r.learned !== null) items.push(["Learning says", `${Math.round(r.learned * 100)}% keep`]);
   els.modalMeta.replaceChildren(...items.flatMap(([k, v]) => {
     const dt = document.createElement("dt");
@@ -962,13 +1097,13 @@ async function renderLearningPanel() {
     els.learnStatus.textContent = "Learning is switched off. Your decisions are still logged.";
   } else {
     els.learnStatus.textContent = `Learning is on. It counts for ${Math.round(learn.weight * 100)}% of each photo's score ` +
-      `and agrees with ${Math.round(learn.accuracy * 100)}% of your past decisions. The share grows as you make more decisions, up to 50%.`;
+      `and guessed ${Math.round(learn.accuracy * 100)}% of your decisions correctly when tested on ones it had not seen (50% is chance). The share grows as you make more decisions, up to 50%.`;
   }
   const changesByRun = new Map();
   entries.forEach((e) => changesByRun.set(e.run, (changesByRun.get(e.run) || 0) + 1));
   const rows = runs.slice(-25).reverse().map((r) => {
     const tr = document.createElement("tr");
-    [fmtDate(r.t), r.photos, r.shortlisted, changesByRun.get(r.id) || 0, formatDuration(r.seconds),
+    [fmtDate(r.t), r.version || "", r.photos, r.shortlisted, changesByRun.get(r.id) || 0, formatDuration(r.seconds),
       r.learnWeight ? `${Math.round(r.learnWeight * 100)}%` : "off"].forEach((v) => {
       const td = document.createElement("td");
       td.textContent = String(v);
@@ -979,7 +1114,7 @@ async function renderLearningPanel() {
   if (!rows.length) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
-    td.colSpan = 6;
+    td.colSpan = 7;
     td.textContent = "No cullings yet.";
     tr.append(td);
     rows.push(tr);
@@ -1031,14 +1166,128 @@ els.learnReset.addEventListener("click", async () => {
   rerank();
 });
 
+// ---------- People panel ----------
+let peopleUrls = [];
+function renderPeople() {
+  peopleUrls.forEach((u) => URL.revokeObjectURL(u));
+  peopleUrls = [];
+  const cover = peopleCoverage(lastRows);
+  const inShort = new Map();
+  lastRows.filter(isShortlisted).forEach((r) => new Set(r.allPeople).forEach((id) => inShort.set(id, (inShort.get(id) || 0) + 1)));
+  els.peopleLead.textContent = mergeFrom !== null
+    ? "Now click \"Same person\" on the other card that shows this person, or click it again to cancel."
+    : !persons.length ? "No people found yet. Add photos first."
+      : `${cover.total} people found, ${cover.covered} in the shortlist. The couple and family are a suggestion: correct anyone with the menu, and the shortlist updates at once.` +
+        (cover.missing ? ` Not covered: ${cover.missing}${cover.noGood ? ` (${cover.noGood} without a sharp, open-eyed photo)` : ""}.` : "");
+  const order = { couple: 0, family: 1, guest: 2, hide: 3 };
+  const list = persons.filter((p) => cover.main.has(p.id) || p.role === "hide" || p.fixed)
+    .sort((a, b) => order[a.role] - order[b.role] || b.photos - a.photos);
+  els.peopleList.replaceChildren(...list.map((p) => {
+    const card = document.createElement("div");
+    card.className = `person ${p.role}` + (mergeFrom === p.id ? " merging" : "") + (inShort.has(p.id) || p.role === "hide" ? "" : " missing");
+    const face = document.createElement("button");
+    face.type = "button";
+    face.className = "face";
+    face.title = "Show this person's photos";
+    face.setAttribute("aria-label", `Show the ${p.photos} photos of this person`);
+    if (p.crop) {
+      const img = document.createElement("img");
+      const url = URL.createObjectURL(p.crop);
+      peopleUrls.push(url);
+      img.src = url;
+      img.alt = "";
+      img.loading = "lazy";
+      face.append(img);
+    }
+    face.addEventListener("click", () => { setPersonFilter(p.id); els.peopleModal.classList.remove("show"); });
+    const info = document.createElement("small");
+    info.textContent = `${p.photos} photo${p.photos === 1 ? "" : "s"} · ${inShort.get(p.id) || 0} shortlisted`;
+    const sel = document.createElement("select");
+    sel.setAttribute("aria-label", "Role");
+    Object.entries(ROLE_NAMES).forEach(([v, label]) => {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = label + (v === p.role && !p.fixed && v !== "guest" ? " (auto)" : "");
+      sel.append(o);
+    });
+    sel.value = p.role;
+    sel.addEventListener("change", () => correctPerson(p, sel.value));
+    const same = document.createElement("button");
+    same.type = "button";
+    same.className = "btn link";
+    same.textContent = "Same person";
+    same.title = "Join two cards that show the same person";
+    same.addEventListener("click", () => {
+      if (mergeFrom === null) { mergeFrom = p.id; renderPeople(); return; }
+      const other = persons[mergeFrom];
+      mergeFrom = null;
+      if (other && other.id !== p.id) joinPersons(other, p); else renderPeople();
+    });
+    card.append(face, info, sel, same);
+    return card;
+  }));
+}
+async function correctPerson(p, role) {
+  p.fixed = role;
+  peopleLog.roles.push({ emb: p.unit, role, t: Date.now() });
+  await settingPut("people", peopleLog);
+  rerank();
+  renderPeople();
+}
+async function joinPersons(a, b) {
+  const role = a.fixed || b.fixed;
+  peopleLog.links.push({ a: a.unit, b: b.unit, t: Date.now() });
+  if (role) peopleLog.roles.push({ emb: a.unit, role, t: Date.now() });
+  await settingPut("people", peopleLog);
+  personFilter = null;
+  findPeople(lastItems);
+  rerank();
+  renderPeople();
+}
+function setPersonFilter(id) {
+  personFilter = id;
+  selectedIdx = -1;
+  els.personChip.hidden = id === null;
+  if (id !== null) els.personChip.textContent = `One person (${ROLE_NAMES[persons[id].role]})  ✕`;
+  refresh();
+}
+els.personChip.addEventListener("click", () => setPersonFilter(null));
+els.peopleOpen.addEventListener("click", () => { mergeFrom = null; renderPeople(); els.peopleModal.classList.add("show"); });
+els.peopleClose.addEventListener("click", () => els.peopleModal.classList.remove("show"));
+els.peopleModal.addEventListener("click", (e) => { if (e.target === els.peopleModal) els.peopleModal.classList.remove("show"); });
+
+// ---------- Version log ----------
+els.versionOpen.textContent = `v${VERSION}`;
+els.versionOpen.addEventListener("click", async () => {
+  const runs = await getAll(STORE_RUNS);
+  els.versionList.replaceChildren(...VERSIONS.map((v) => {
+    const box = document.createElement("section");
+    const h = document.createElement("h3");
+    h.textContent = `${v.v} · ${v.title}`;
+    const when = document.createElement("small");
+    const used = runs.filter((r) => r.version === v.v).length;
+    when.textContent = new Date(`${v.date}T12:00`).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) +
+      (used ? ` · ${used} culling${used === 1 ? "" : "s"} in this browser` : "");
+    const ul = document.createElement("ul");
+    v.changes.forEach((c) => { const li = document.createElement("li"); li.textContent = c; ul.append(li); });
+    box.append(h, when, ul);
+    return box;
+  }));
+  els.versionModal.classList.add("show");
+});
+els.versionClose.addEventListener("click", () => els.versionModal.classList.remove("show"));
+els.versionModal.addEventListener("click", (e) => { if (e.target === els.versionModal) els.versionModal.classList.remove("show"); });
+
 // Keyboard: K keep, X reject, Space tick for a bulk action, arrows move, Enter opens, Esc closes.
-const anyDialogOpen = () => [helpEl, els.learnModal, els.rawModal].some((m) => m.classList.contains("show"));
+const anyDialogOpen = () => [helpEl, els.learnModal, els.rawModal, els.peopleModal, els.versionModal].some((m) => m.classList.contains("show"));
 document.addEventListener("keydown", (e) => {
   if (e.target.matches && e.target.matches("input:not(.tick), select, textarea")) return;
   if (e.key === "Escape") {
     closeHelp();
     els.learnModal.classList.remove("show");
     els.rawModal.classList.remove("show");
+    els.peopleModal.classList.remove("show");
+    els.versionModal.classList.remove("show");
     closePreview();
     return;
   }
@@ -1282,12 +1531,13 @@ els.dlPicks.addEventListener("click", async () => {
 
 els.dlCsv.addEventListener("click", () => {
   const header = ["rank", "file", "result", "decision", "shortlisted", "score", "sharpness",
-    "clipped_fraction", "faces", "closed_faces", "learned_keep", "reasons"];
+    "clipped_fraction", "faces", "closed_faces", "learned_keep", "blur_px", "people", "reasons"];
   const lines = [header.join(",")];
   for (const r of lastRows) {
-    lines.push([r.rank, r.file, TIER_NAMES[r.tier], r.decision || "automatic",
+    lines.push([r.rank, r.file, resultName(r), r.decision || "automatic",
       isShortlisted(r), r.score.toFixed(4), r.sharpness.toFixed(2), r.clipped.toFixed(4),
-      r.faces, r.closed, r.learned === null ? "" : r.learned.toFixed(2), r.reasons.join("; ")].map(csvEscape).join(","));
+      r.faces, r.closed, r.learned === null ? "" : r.learned.toFixed(2), r.blur === null ? "" : r.blur.toFixed(2),
+      r.people.map((p) => `${persons[p.id].role}-${p.id + 1}`).join(" "), r.reasons.join("; ")].map(csvEscape).join(","));
   }
   saveBlob(new Blob([lines.join("\n") + "\n"], { type: "text/csv" }), "culling-report.csv");
 });
@@ -1305,6 +1555,8 @@ function applyOptions(o) {
   if (!o) return;
   els.target.value = o.top;
   els.dup.value = String(o.dup);
+  if (o.mode) els.mode.value = o.mode;
+  if (o.focus) els.focus.value = o.focus;
   els.eye.value = o.eye;
   els.eyeVal.textContent = Number(o.eye).toFixed(2);
   if (o.checks) {
@@ -1327,10 +1579,12 @@ async function restoreSession() {
   stubs.forEach((f, i) => { if (saved[i] && saved[i].thumb) items.push(makeItem(f, saved[i])); });
   const missing = stubs.length - items.length;
   if (!items.length) {
-    els.picked.textContent = `Last session (${stubs.length} photos) was not read yet. Add the same photos to continue.`;
+    els.picked.textContent = `Add the ${stubs.length} photos of your last session again to continue. Your decisions are kept.`;
     return false;
   }
   lastItems = items;
+  await loadPeopleLog();
+  findPeople(lastItems);
   currentRunId = session.runId ?? null;
   showWorkspace(true);
   await refreshLearning();
@@ -1399,6 +1653,8 @@ function readOptions() {
     top: Math.max(1, parseInt(els.target.value, 10) || 200),
     dup: parseInt(els.dup.value, 10) || 8,
     eye: parseFloat(els.eye.value) || 0.18,
+    mode: els.mode.value,
+    focus: els.focus.value,
     checks: {
       sharp: els.ckSharp.checked,
       expo: els.ckExpo.checked,
@@ -1422,6 +1678,9 @@ async function runCulling() {
   selectedIdx = -1;
   lastClickedIdx = -1;
   selectedKeys.clear();
+  persons = [];
+  personFilter = null;
+  els.personChip.hidden = true;
   currentFilter = "all";
   refreshTabCounts();
   updateStats([]);
@@ -1436,7 +1695,7 @@ async function runCulling() {
   els.sessionNote.textContent = "Session saved automatically as photos are read";
 
   try {
-    const items = await ingest(files, opts);
+    const items = await ingest(files);
     lastItems = items.filter(Boolean);
     if (skippedNames.length) {
       els.warn.classList.add("err");
@@ -1448,14 +1707,17 @@ async function runCulling() {
       setProgress(0, 1, "No readable photos. Check the file types, then try again.", true);
       return;
     }
-    setProgress(lastItems.length, lastItems.length, "Ranking photos...");
+    setProgress(lastItems.length, lastItems.length, "Recognising people and choosing the shortlist...");
+    await new Promise((r) => setTimeout(r, 30)); // let the message show
+    await loadPeopleLog();
+    findPeople(lastItems);
     await refreshLearning();
     running = false;
     rerank();
     const secs = (performance.now() - t0) / 1000;
     const shortlisted = shortlistRows().length;
     currentRunId = await dbDo(STORE_RUNS, "readwrite", (s) => s.add({
-      t: Date.now(), photos: lastItems.length, fromSaved: null, shortlisted, top: opts.top,
+      t: Date.now(), version: VERSION, people: persons.length, photos: lastItems.length, fromSaved: null, shortlisted, top: opts.top,
       settings: opts, seconds: secs, learnWeight: learn.weight, learnN: learn.n,
     })) ?? null;
     await saveSession(files, opts, { runId: currentRunId });
